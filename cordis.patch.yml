@@ -1,0 +1,15 @@
+# dsh-qingyi-mind bundle patch —— 把 Qingyi-Mind 心智插件挂进 DSH profile 配置树。
+# 请按需修改 scopeCwd 与 dbPath 后启用（也可参考 cordis.patch.yml.example）。
+- insert:
+    - id: qingyi-mind
+      name: 'dsh-qingyi-mind'
+      config:
+        enabled: true
+        scopeCwd: ''
+        sessionScope: 'private:default'
+        dbPath: './data/mind.sqlite'
+        includeEmotion: true
+        recallBudget: 4
+        attentionBudget: 4
+        maxChars: 1500
+        order: 902

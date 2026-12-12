@@ -1,0 +1,21 @@
+# dsh-qingyi-mind 示例配置模板（复制或修改 cordis.patch.yml 使用）
+- insert:
+    - id: qingyi-mind
+      name: 'dsh-qingyi-mind'
+      config:
+        enabled: true
+        # 仅在指定工作区生效；留空字符串表示对所有工作区生效
+        scopeCwd: ''
+        # 会话隔离作用域标识
+        sessionScope: 'private:default'
+        # SQLite 主库路径（同目录下会自动生成纯索引旁路库 vectors.sqlite）
+        dbPath: './data/mind.sqlite'
+        # 可选：Python 可执行文件路径，默认使用系统 PATH 中的 python
+        pythonPath: 'python'
+        # 可选：插件运行日志文件路径；留空则不写文件日志
+        logFile: ''
+        includeEmotion: true
+        recallBudget: 4
+        attentionBudget: 4
+        maxChars: 1500
+        order: 902

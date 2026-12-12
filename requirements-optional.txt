@@ -1,0 +1,9 @@
+# Optional dependencies for local semantic vector retrieval & Chinese word segmentation.
+# Core lexical + Ripple retrieval works with Python 3.10+ standard library only (zero pip installs required).
+#
+# Install with:
+#   pip install -r requirements-optional.txt
+
+numpy>=1.24,<3
+onnxruntime>=1.16
+jieba>=0.42.1

@@ -1,0 +1,19 @@
+{
+  "name": "dsh-qingyi-mind",
+  "version": "0.2.0",
+  "description": "Qingyi-Mind Enhanced for DSH：基于清漪（QingyiPersonal）魔改增强的零云端费用记忆插件——单一写入者事件溯源 + 本地 23MB 向量 RRF 融合 + P0/P1 精准召回 + CRAG 低置信弃权 + 同会话防复读冷却 + 因果溯源查账",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "license": "MIT"
+}
