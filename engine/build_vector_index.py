@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from pathlib import Path
 
@@ -22,9 +21,8 @@ import vector_index as vi  # noqa: E402
 
 
 def main() -> int:
-    default_db = os.getenv("MIND_DB_PATH") or str(Path(__file__).resolve().parent.parent / "data" / "mind.sqlite")
     parser = argparse.ArgumentParser(description="Build/sync Qingyi sidecar vector index")
-    parser.add_argument("--db", default=default_db)
+    parser.add_argument("--db", default=os.environ.get("MIND_DB_PATH", "./mind.sqlite"))
     parser.add_argument("--vec-db", default="")
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--threads", type=int, default=4)

@@ -1,25 +1,5 @@
-"""她自己的「认知账本」：事件、经历、信念、承诺、目标、行动。
-
-这是《人格内核路线》阶段 0 和 1 的落地：
-
-  阶段 0（统一证据）
-    · 真实发生过的事有稳定 ID，重复观察不会记成两件事；
-    · 人物有稳定身份（QQ → person），话题主体和收件人是两个字段；
-    · 每一个对外动作都留一条账：为什么产生、发给谁、到哪一步了；
-    · 「发出」「Bot 接受」「对方看到」必须分开写 —— 发出请求不等于送达。
-
-  阶段 1（自传体记忆）
-    · 经历 / 信念 / 承诺 / 目标彼此关联，而不是几串短文本；
-    · 信念只能「修订」，不能覆盖：修订必须带理由和证据；
-    · 能回答「什么改变了你的想法」—— 答案来自修订记录与真实事件；
-    · 旧档案保守迁移：来源标 legacy、时间未知就留空，不补造生平。
-
-设计边界（对应路线文档第 3.2 节）：
-    本模块是状态/事实的**唯一写入者**。LLM 只能通过这里的显式 API 提交候选，
-    不能直接写「发生过什么 / 我已完成 / 我的人格变了」。
-
-不用图数据库：对象少、关系浅，SQLite 的关联表足够，而且可断点回放。
-"""
+# -*- coding: utf-8 -*-
+"""self_model —— Qingyi-Mind SQLite 认知账本与单一写入者核心存储层。"""
 import hashlib
 import json
 import os
@@ -28,277 +8,11 @@ import sqlite3
 import time
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
+from pathlib import Path
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS layer_revision (
- seq INTEGER PRIMARY KEY AUTOINCREMENT, layer TEXT NOT NULL,
- content_hash TEXT NOT NULL, content TEXT NOT NULL, reason TEXT NOT NULL,
- ts REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS consent_record (
- id TEXT PRIMARY KEY, recipient TEXT NOT NULL, action TEXT NOT NULL,
- decision TEXT NOT NULL, reason TEXT NOT NULL, ts REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS consent_revocation (
- consent_id TEXT PRIMARY KEY, reason TEXT NOT NULL, ts REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS action_outbox (
- logical_key TEXT PRIMARY KEY, digest TEXT NOT NULL, payload TEXT NOT NULL,
- parts INTEGER NOT NULL, created REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS outbox_part (
- logical_key TEXT NOT NULL, part INTEGER NOT NULL, state TEXT NOT NULL,
- receipt TEXT NOT NULL DEFAULT '', PRIMARY KEY(logical_key, part)
-);
-CREATE TABLE IF NOT EXISTS evidence_retraction (
- event_id TEXT PRIMARY KEY, reason TEXT NOT NULL, ts REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS cognition_invalidation (
- kind TEXT NOT NULL, object_id TEXT NOT NULL, event_id TEXT NOT NULL,
- PRIMARY KEY(kind, object_id, event_id)
-);
-CREATE TABLE IF NOT EXISTS person (
-    id          TEXT PRIMARY KEY,
-    qq          TEXT UNIQUE,
-    aliases     TEXT NOT NULL DEFAULT '[]',
-    first_seen  REAL NOT NULL,
-    last_seen   REAL NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS event (
-    id          TEXT PRIMARY KEY,
-    kind        TEXT NOT NULL,
-    ts          REAL NOT NULL,
-    session     TEXT NOT NULL DEFAULT '',
-    actor_qq    TEXT NOT NULL DEFAULT '',
-    topic_qq    TEXT NOT NULL DEFAULT '',
-    source      TEXT NOT NULL DEFAULT '',
-    visibility  TEXT NOT NULL DEFAULT 'private',
-    payload     TEXT NOT NULL DEFAULT '{}',
-    dedupe      TEXT UNIQUE,
-    created     REAL NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_event_ts ON event(ts);
-CREATE INDEX IF NOT EXISTS idx_event_topic ON event(topic_qq);
-
-CREATE TABLE IF NOT EXISTS episode (
-    id          TEXT PRIMARY KEY,
-    ts          REAL NOT NULL,
-    summary     TEXT NOT NULL,
-    event_ids   TEXT NOT NULL DEFAULT '[]',
-    perspective TEXT NOT NULL DEFAULT 'self',
-    is_legacy   INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS belief (
-    id          TEXT PRIMARY KEY,
-    proposition TEXT NOT NULL,
-    subject_qq  TEXT NOT NULL DEFAULT '',
-    confidence  REAL,
-    status      TEXT NOT NULL DEFAULT 'active',
-    source      TEXT NOT NULL DEFAULT '',
-    first_ts    REAL NOT NULL,
-    last_ts     REAL NOT NULL,
-    is_legacy   INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS belief_evidence (
-    belief_id   TEXT NOT NULL,
-    event_id    TEXT NOT NULL,
-    relation    TEXT NOT NULL DEFAULT 'support',
-    weight      REAL NOT NULL DEFAULT 1.0,
-    ts          REAL NOT NULL,
-    PRIMARY KEY (belief_id, event_id, relation)
-);
-
-CREATE TABLE IF NOT EXISTS belief_revision (
-    id          TEXT PRIMARY KEY,
-    belief_id   TEXT NOT NULL,
-    old_text    TEXT NOT NULL DEFAULT '',
-    new_text    TEXT NOT NULL,
-    reason      TEXT NOT NULL DEFAULT '',
-    event_ids   TEXT NOT NULL DEFAULT '[]',
-    ts          REAL NOT NULL
-);
-
--- M02：一条命题绑定一句原话。belief_evidence 只说「挂哪个事件」，
--- 这里说「挂的是那个事件里的哪一段」，quote/offset 可逐字复核。
-CREATE TABLE IF NOT EXISTS claim_span (
-    belief_id       TEXT NOT NULL,
-    event_id        TEXT NOT NULL,
-    quote           TEXT NOT NULL,
-    span_start      INTEGER NOT NULL,
-    span_end        INTEGER NOT NULL,
-    source_revision TEXT NOT NULL DEFAULT '',
-    match_kind      TEXT NOT NULL DEFAULT 'model_quote',
-    subject_ref     TEXT NOT NULL DEFAULT '',
-    subject_basis   TEXT NOT NULL DEFAULT '',
-    ts              REAL NOT NULL,
-    PRIMARY KEY (belief_id, event_id, span_start, span_end)
-);
-CREATE INDEX IF NOT EXISTS idx_claim_span_event ON claim_span(event_id);
-
--- 无依据/暂缓的命题留在这里等人工或后续证据，绝不混进已核验信念（X05）。
-CREATE TABLE IF NOT EXISTS claim_candidate (
-    id                   TEXT PRIMARY KEY,
-    restatement          TEXT NOT NULL,
-    kind                 TEXT NOT NULL DEFAULT '',
-    subject_ref          TEXT NOT NULL DEFAULT '',
-    decision             TEXT NOT NULL,
-    reasons              TEXT NOT NULL DEFAULT '[]',
-    evidence             TEXT NOT NULL DEFAULT '[]',
-    source_session       TEXT NOT NULL DEFAULT '',
-    visibility           TEXT NOT NULL DEFAULT 'private',
-    candidate_confidence REAL,
-    state                TEXT NOT NULL DEFAULT 'pending_review',
-    created              REAL NOT NULL,
-    dedupe               TEXT UNIQUE
-);
-
-CREATE TABLE IF NOT EXISTS commitment (
-    id          TEXT PRIMARY KEY,
-    to_qq       TEXT NOT NULL DEFAULT '',
-    text        TEXT NOT NULL,
-    due_ts      REAL,
-    status      TEXT NOT NULL DEFAULT 'open',
-    created     REAL NOT NULL,
-    closed      REAL,
-    event_ids   TEXT NOT NULL DEFAULT '[]'
-);
-
-CREATE TABLE IF NOT EXISTS goal (
-    id          TEXT PRIMARY KEY,
-    owner_qq    TEXT NOT NULL DEFAULT '',
-    text        TEXT NOT NULL,
-    motive      TEXT NOT NULL DEFAULT '',
-    origin      TEXT NOT NULL DEFAULT '',
-    success     TEXT NOT NULL DEFAULT '',
-    status      TEXT NOT NULL DEFAULT 'active',
-    parent_event TEXT NOT NULL DEFAULT '',
-    created     REAL NOT NULL,
-    closed      REAL
-);
-
-CREATE TABLE IF NOT EXISTS action (
-    id          TEXT PRIMARY KEY,
-    kind        TEXT NOT NULL,
-    goal_id     TEXT NOT NULL DEFAULT '',
-    target_qq   TEXT NOT NULL DEFAULT '',
-    topic_qq    TEXT NOT NULL DEFAULT '',
-    visibility  TEXT NOT NULL DEFAULT 'private',
-    scope       TEXT NOT NULL DEFAULT '',
-    text        TEXT NOT NULL DEFAULT '',
-    state       TEXT NOT NULL DEFAULT 'proposed',
-    reason      TEXT NOT NULL DEFAULT '',
-    event_ids   TEXT NOT NULL DEFAULT '[]',
-    echo        TEXT NOT NULL DEFAULT '',
-    created     REAL NOT NULL,
-    updated     REAL NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_action_state ON action(state);
-
-CREATE TABLE IF NOT EXISTS self_view_rev (
-    id          TEXT PRIMARY KEY,
-    ts          REAL NOT NULL,
-    text        TEXT NOT NULL,
-    reason      TEXT NOT NULL DEFAULT '',
-    event_ids   TEXT NOT NULL DEFAULT '[]'
-);
-
-CREATE TRIGGER IF NOT EXISTS invalidate_reused_belief_evidence
-AFTER INSERT ON belief_evidence
-WHEN EXISTS (SELECT 1 FROM evidence_retraction WHERE event_id=NEW.event_id)
-BEGIN
- UPDATE belief SET status='invalidated', confidence=NULL WHERE id=NEW.belief_id;
-END;
-CREATE TRIGGER IF NOT EXISTS invalidate_reused_goal
-AFTER INSERT ON goal
-WHEN EXISTS (SELECT 1 FROM evidence_retraction WHERE event_id=NEW.parent_event)
-BEGIN
- UPDATE goal SET status='invalidated' WHERE id=NEW.id;
- INSERT OR IGNORE INTO cognition_invalidation VALUES('goal',NEW.id,NEW.parent_event);
-END;
-CREATE TRIGGER IF NOT EXISTS invalidate_reused_self_view
-AFTER INSERT ON self_view_rev
-BEGIN
- INSERT OR IGNORE INTO cognition_invalidation
- SELECT 'self_view_rev', NEW.id, r.event_id FROM evidence_retraction r
- JOIN json_each(NEW.event_ids) j ON j.value=r.event_id;
-END;
-CREATE TRIGGER IF NOT EXISTS invalidate_reused_episode
-AFTER INSERT ON episode
-BEGIN
- INSERT OR IGNORE INTO cognition_invalidation
- SELECT 'episode', NEW.id, r.event_id FROM evidence_retraction r
- JOIN json_each(NEW.event_ids) j ON j.value=r.event_id;
-END;
-CREATE TRIGGER IF NOT EXISTS invalidate_reused_commitment
-AFTER INSERT ON commitment
-BEGIN
- INSERT OR IGNORE INTO cognition_invalidation
- SELECT 'commitment', NEW.id, r.event_id FROM evidence_retraction r
- JOIN json_each(NEW.event_ids) j ON j.value=r.event_id;
-END;
-CREATE TABLE IF NOT EXISTS meta (
-    key         TEXT PRIMARY KEY,
-    value       TEXT
-);
-
--- M05：派生来源 DAG 与失效传播（统一方案 §20.5）。边方向 derived→source；
--- 修正记录不可变只追加；对象状态单调（失效不洗回）；epoch 存 meta，
--- 快照与 epoch 推进在同一事务里落账。旧 cognition_invalidation 路径不动。
-CREATE TABLE IF NOT EXISTS derivation_edge (
-    derived_id   TEXT NOT NULL,
-    source_id    TEXT NOT NULL,
-    derived_kind TEXT NOT NULL DEFAULT '',
-    source_kind  TEXT NOT NULL DEFAULT '',
-    basis        TEXT NOT NULL DEFAULT '',
-    ts           REAL NOT NULL,
-    PRIMARY KEY (derived_id, source_id)
-);
-CREATE TABLE IF NOT EXISTS correction_record (
-    id              TEXT PRIMARY KEY,
-    kind            TEXT NOT NULL,
-    target_id       TEXT NOT NULL,
-    reason          TEXT NOT NULL,
-    scope           TEXT NOT NULL DEFAULT '',
-    new_revision_id TEXT NOT NULL DEFAULT '',
-    ts              REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS object_validity_state (
-    object_id          TEXT PRIMARY KEY,
-    status             TEXT NOT NULL,
-    reasons            TEXT NOT NULL DEFAULT '[]',
-    remaining_supports TEXT NOT NULL DEFAULT '[]',
-    revoked_scopes     TEXT NOT NULL DEFAULT '[]',
-    epoch              INTEGER NOT NULL,
-    updated            REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS invalidation_snapshot (
-    epoch          INTEGER NOT NULL,
-    snapshot_id    TEXT NOT NULL,
-    correction_ids TEXT NOT NULL DEFAULT '[]',
-    payload        TEXT NOT NULL DEFAULT '{}',
-    ts             REAL NOT NULL,
-    PRIMARY KEY (epoch, snapshot_id)
-);
-"""
-
-ACTION_STATES = ("proposed", "authorized", "generated", "submitted",
-                 "accepted", "failed", "unknown")
-# 收到回执只能从「已提交」往前走；不允许 failed 反过来变 accepted 这种幽灵复活
-_ALLOWED = {
-    "proposed": {"authorized", "failed", "unknown"},
-    "authorized": {"generated", "failed", "unknown"},
-    "generated": {"submitted", "failed", "unknown"},
-    "submitted": {"accepted", "failed", "unknown"},
-    "accepted": set(),
-    "failed": set(),
-    "unknown": set(),
-}
-
-
+from self_model_schema import ACTION_STATES, _SCHEMA, _ALLOWED
 _INITIALIZED_SCHEMAS = set()
+_event_index = None
 
 
 def _db_file_sig(path):
@@ -667,6 +381,74 @@ def pending_claims(limit=50, state="pending_review"):
         return []
 
 
+def _draft_overlaps_belief(draft_text, belief_text, *, jaccard_threshold=0.40, prefix_len=12):
+    """判断待审草稿 restatement 与新写入正式信念是否高度重合。"""
+    draft = str(draft_text or '').strip()
+    belief = str(belief_text or '').strip()
+    if not draft or not belief:
+        return False
+    d_norm = re.sub(r'\s+', '', draft)
+    b_norm = re.sub(r'\s+', '', belief)
+    if d_norm == b_norm:
+        return True
+    if prefix_len > 0 and len(d_norm) >= prefix_len and len(b_norm) >= prefix_len:
+        if d_norm[:prefix_len] == b_norm[:prefix_len]:
+            return True
+    import text_tokens
+    d_toks = text_tokens.tokens(draft)
+    b_toks = text_tokens.tokens(belief)
+    if not d_toks or not b_toks:
+        return False
+    union = len(d_toks | b_toks)
+    if not union:
+        return False
+    return (len(d_toks & b_toks) / union) >= float(jaccard_threshold)
+
+
+def dismiss_matching_claim_candidates(proposition, *, source_session="", now=None,
+                                      window_sec=600.0, jaccard_threshold=0.40,
+                                      prefix_len=12):
+    """新信念正式落账后，自动销掉同会话近期高度重合的 pending_review 草稿。"""
+    prop = str(proposition or '').strip()
+    scope = str(source_session or '').strip()[:80]
+    if not prop or not scope:
+        return []
+    at = _now(now)
+    since = at - float(window_sec)
+    c = _ro_db()
+    if c is None:
+        return []
+    try:
+        with closing(c):
+            rows = c.execute(
+                "SELECT id, restatement FROM claim_candidate "
+                "WHERE state='pending_review' AND source_session=? "
+                "AND kind IN ('belief', 'claim', 'preference', '') "
+                "AND created >= ? AND created <= ? "
+                "ORDER BY created DESC LIMIT 50",
+                (scope, since, at),
+            ).fetchall()
+    except Exception:
+        return []
+    matched = [
+        str(r['id']) for r in rows
+        if _draft_overlaps_belief(
+            r['restatement'], prop,
+            jaccard_threshold=jaccard_threshold,
+            prefix_len=prefix_len,
+        )
+    ]
+    if not matched:
+        return []
+    with _transaction() as wc:
+        wc.execute(
+            "UPDATE claim_candidate SET state='dismissed' "
+            "WHERE state='pending_review' AND id IN (%s)" % ','.join('?' * len(matched)),
+            matched,
+        )
+    return matched
+
+
 def _person_qq_map(refs):
     """只读把 per_* 反查成 raw QQ。查不到留空，绝不写 person 行（X13/X15）。"""
     wanted = sorted({r for r in refs if str(r).startswith('per_')})
@@ -684,150 +466,55 @@ def _person_qq_map(refs):
         return {}
 
 
-def retrieval_beliefs(limit=200, *, query="", strict=False):
-    """只读取出当前有效信念及其逐命题原句，供统一检索适配器（R01）。
-
-    不写账本、不建人物。撤回/失效的信念不返回；它的证据事件若被撤回，
-    对应 span 也一并剔除——旧投影不许把已撤回的依据复活（X06）。
-    """
-    c = None
-    try:
-        c = _ro_db()
-        if c is None:
-            return []
-        sql = ("SELECT b.* FROM belief b WHERE b.status='active' AND NOT EXISTS "
-               "(SELECT 1 FROM cognition_invalidation i WHERE i.kind='belief' "
-               " AND i.object_id=b.id)")
-        params = []
-        terms = []
-        if query:
-            import text_tokens
-            terms = text_tokens.query_core_terms(query, limit=24)
-        if terms:
-            like_patterns = [
-                "%" + x.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-                for x in terms
-            ]
-            sql += (" AND (" + " OR ".join(
-                ["b.proposition LIKE ? ESCAPE '\\'"] * len(like_patterns)) + ")")
-            params.extend(like_patterns)
-            hit_expr = " + ".join(
-                ["CASE WHEN b.proposition LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END"] * len(like_patterns)
-            )
-            sql += f" ORDER BY ({hit_expr}) DESC, b.last_ts DESC LIMIT ?"
-            params.extend(like_patterns)
-        else:
-            sql += " ORDER BY b.last_ts DESC LIMIT ?"
-        params.append(max(0, int(limit)))
-        beliefs = [dict(r) for r in c.execute(sql, params).fetchall()]
-        out = []
-        for row in beliefs:
-            spans = [dict(s) for s in c.execute(
-                "SELECT * FROM claim_span WHERE belief_id=? ORDER BY event_id,span_start",
-                (row['id'],)).fetchall()]
-            refs = [str(r['event_id']) for r in c.execute(
-                "SELECT event_id FROM belief_evidence WHERE belief_id=? AND relation='support'",
-                (row['id'],)).fetchall()]
-            live = []
-            for eid in refs:
-                usable = c.execute(
-                    "SELECT e.payload FROM event e WHERE e.id=? AND NOT EXISTS "
-                    "(SELECT 1 FROM evidence_retraction r WHERE r.event_id=e.id)",
-                    (eid,)).fetchone()
-                if usable:
-                    payload = _uj(usable['payload'], {})
-                    if not payload.get('synthetic') and payload.get('evidence_origin') != 'verification':
-                        live.append(eid)
-            row['evidence_event_ids'] = live
-            row['evidence_spans'] = [s for s in spans if s['event_id'] in live]
-            row['invalidated'] = not live and bool(refs)
-            # 范围只能由真实来源事件决定，且取最窄的那个（§6.1 派生范围只能相同或更窄）。
-            sessions, visibilities = [], []
-            for eid in live:
-                event = c.execute("SELECT session,visibility FROM event WHERE id=?",
-                                  (eid,)).fetchone()
-                if event:
-                    sessions.append(str(event['session'] or ''))
-                    visibilities.append(str(event['visibility'] or 'private'))
-            row['source_sessions'] = sorted(set(s for s in sessions if s))
-            row['visibility'] = ('private' if 'private' in visibilities
-                                 else 'group' if 'group' in visibilities
-                                 else 'private' if not visibilities else 'public')
-            out.append(row)
-        return out
-    except Exception:
-        if strict:
-            raise
-        return []
-    finally:
-        if c is not None:
-            c.close()
+# Shared by the lexical reader, vector hydration and transactional updates.
+ASSISTANT_INFERENCE = 'assistant_inference'
 
 
-def _is_synthetic_noise_text(text):
-    import text_tokens
-    return text_tokens.is_synthetic_noise_text(text)
+def belief_epistemic_kind(row, spans):
+    if row.get('is_legacy') or not spans or row.get('source') == ASSISTANT_INFERENCE:
+        return 'inferred'
+    return 'looked_up' if row.get('source') == 'tool_verified' else 'reported'
 
 
-def _event_matches_session_id(item, payload, exclude_session_id):
-    if not exclude_session_id:
-        return False
-    if str(item.get('session') or '').strip() == exclude_session_id:
-        return True
-    pl_sid = str(payload.get('session_id') or '').strip()
-    if pl_sid and pl_sid == exclude_session_id:
-        return True
-    turn_id = str(payload.get('turn_id') or '').strip()
-    if turn_id and (turn_id == exclude_session_id or turn_id.startswith(exclude_session_id + ':')):
-        return True
-    dedupe = str(item.get('dedupe') or '').strip()
-    if dedupe and dedupe.startswith('turn:' + exclude_session_id + ':'):
-        return True
-    return False
+ACTIVE_BELIEF_SQL = """b.status='active'
+    AND NOT EXISTS (SELECT 1 FROM cognition_invalidation i
+                    WHERE i.kind='belief' AND i.object_id=b.id)
+    AND NOT EXISTS (SELECT 1 FROM object_validity_state v
+                    WHERE v.object_id=b.id AND v.status IN ('invalidated','superseded'))"""
+
+VALID_COMMITMENT_SQL = """NOT EXISTS (
+        SELECT 1 FROM cognition_invalidation i
+        WHERE i.kind='commitment' AND i.object_id=commitment.id)
+    AND NOT EXISTS (SELECT 1 FROM object_validity_state v
+        WHERE v.object_id=commitment.id AND v.status IN ('invalidated','superseded'))
+    AND NOT EXISTS (SELECT 1 FROM json_each(commitment.event_ids) j
+        JOIN evidence_retraction r ON r.event_id=j.value)"""
+
+VALID_GOAL_SQL = """NOT EXISTS (
+        SELECT 1 FROM cognition_invalidation i WHERE i.kind='goal' AND i.object_id=goal.id)
+    AND NOT EXISTS (SELECT 1 FROM object_validity_state v
+        WHERE v.object_id=goal.id AND v.status IN ('invalidated','superseded'))
+    AND NOT EXISTS (SELECT 1 FROM evidence_retraction r WHERE r.event_id=goal.parent_event)"""
+
+# Do not reintroduce a retired fact through its source event or vector window.
+HISTORICAL_EVENTS_SQL = f"""SELECT be.event_id FROM belief_evidence be
+    JOIN belief b ON b.id=be.belief_id
+    WHERE be.relation LIKE 'history:%' OR (be.relation='support' AND NOT ({ACTIVE_BELIEF_SQL}))"""
 
 
-def retrieval_events(query, scopes, *, limit=80, as_of_time=None, exclude_session_id=None):
-    import text_tokens
-    terms = text_tokens.query_core_terms(query, limit=24)
-    want = max(0, int(limit))
-    if not terms or not scopes or want == 0:
-        return []
-    excl_sid = str(exclude_session_id or '').strip()
-    sql_limit = min(max(want * 4, want + 120), 600)
-    c=_ro_db()
-    if c is None:
-        return []
-    try:
-        like_patterns = [
-            '%' + x.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + '%'
-            for x in terms
-        ]
-        scope_sql=' OR '.join(['session=?']*len(scopes))
-        text_sql=' OR '.join(["payload LIKE ? ESCAPE '\\'"]*len(like_patterns))
-        hit_expr=' + '.join(["CASE WHEN payload LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END"]*len(like_patterns))
-        params=list(scopes)+like_patterns+[time.time() if as_of_time is None else float(as_of_time)]+like_patterns+[sql_limit]
-        rows=c.execute("SELECT e.* FROM event e WHERE ("+scope_sql+") AND ("+text_sql+") "
-                       "AND kind IN ('group_message','private_message') AND ts<=? "
-                       "AND NOT EXISTS (SELECT 1 FROM evidence_retraction r WHERE r.event_id=e.id) "
-                       "ORDER BY ("+hit_expr+") DESC, ts DESC LIMIT ?",params).fetchall()
-        result=[]
-        for row in rows:
-            item=dict(row);payload=_uj(item['payload'],{})
-            if payload.get('synthetic') or payload.get('evidence_origin')=='verification':
-                continue
-            if excl_sid and _event_matches_session_id(item, payload, excl_sid):
-                continue
-            text=str(payload.get('text') or '')
-            if _is_synthetic_noise_text(text):
-                continue
-            item['text']=text
-            result.append(item)
-            if len(result) >= want:
-                break
-        return result
-    finally:
-        c.close()
 
+from self_model_retrieval import (  # noqa: E402
+    _ASSISTANT_SPEAKERS,
+    _is_assistant_speaker,
+    _is_synthetic_noise_text,
+    _session_turn_key,
+    adjacent_dialogue_events,
+    cross_day_shared_term_events,
+    recent_session_event_ids,
+    retrieval_beliefs,
+    retrieval_events,
+    start_event_index,
+)
 
 def tool_receipts(tool, limit=400):
     """只读取出某个工具的真实执行回执：ref -> [event_id]（R01 用）。
@@ -860,6 +547,32 @@ def tool_receipts(tool, limit=400):
         return {}
 
 
+def _user_message(event, payload):
+    # Old belief_revision rows could claim the owner's speaker ID. Require a chat origin.
+    return event['kind'] == 'private_message' and (
+        event['source'] in ('dsh_chat', 'history_chat_backfill')
+        or (bool(payload.get('turn_id')) and str(event['dedupe']).endswith(':user')))
+
+
+def recent_user_event(scope, speaker, quote, now, limit=200):
+    """Find the latest usable chat message containing a literal quote, within scope."""
+    with closing(_ro_db()) as c:
+        rows = c.execute("""
+            SELECT id,kind,source,dedupe,payload FROM event e
+            WHERE session=? AND kind='private_message' AND ts BETWEEN 0 AND ?
+              AND (source IN ('dsh_chat','history_chat_backfill') OR dedupe LIKE 'turn:%:user')
+              AND NOT EXISTS (SELECT 1 FROM evidence_retraction r WHERE r.event_id=e.id)
+            ORDER BY ts DESC, rowid DESC LIMIT ?
+        """, (scope, now, limit))
+        for row in rows:
+            payload = _uj(row['payload'], {})
+            if (payload.get('speaker') == speaker and _user_message(row, payload)
+                    and not payload.get('synthetic') and payload.get('evidence_origin') != 'verification'
+                    and quote in str(payload.get('text') or '')):
+                return row['id']
+    return ''
+
+
 def source_window(event_ids, now=None):
     """把一轮整理读到的事件冻结成只读源记录（§20.3 的「本次冻结窗口」）。
 
@@ -879,8 +592,15 @@ def source_window(event_ids, now=None):
             continue
         payload = _uj(event['payload'], {})
         text = str(payload.get('text') or '')
+        live_tool = (event['kind'] == 'tool_result' and event['source'] == 'tool_observation'
+                     and payload.get('evidence_origin') == 'live' and payload.get('run_id')
+                     and payload.get('ok') is True and payload.get('outcome') == 'success')
+        if live_tool and not text:
+            text = str(payload.get('ref') or '')
         out.append({
             'event_id': event['id'], 'kind': event['kind'], 'text': text,
+            'speaker': payload.get('speaker'), 'user_message': _user_message(event, payload),
+            'live_tool': bool(live_tool),
             'source_revision': _sha(text, event['created']),
             'occurred_at': event['ts'], 'session': event['session'],
             'visibility': event['visibility'],
@@ -935,39 +655,108 @@ def add_evidence(belief_id, event_id, relation="support", weight=1.0, ts=None):
         return False
 
 
+class BeliefUpdateError(ValueError):
+    pass
+
+
+def _scoped_beliefs(c, scope, target="", *, candidates=None):
+    # A belief has no scope column. Require every supporting event to be in scope.
+    sql = f"""SELECT b.* FROM belief b WHERE {ACTIVE_BELIEF_SQL}
+              AND EXISTS (SELECT 1 FROM belief_evidence be
+                          WHERE be.belief_id=b.id AND be.relation='support')
+              AND NOT EXISTS (SELECT 1 FROM belief_evidence be
+                  LEFT JOIN event e ON e.id=be.event_id
+                  LEFT JOIN evidence_retraction r ON r.event_id=be.event_id
+                  WHERE be.belief_id=b.id AND be.relation='support'
+                  AND (e.session IS NOT ? OR r.event_id IS NOT NULL OR
+                       CASE WHEN json_valid(e.payload) THEN
+                         json_extract(e.payload,'$.synthetic') OR
+                         json_extract(e.payload,'$.evidence_origin')='verification'
+                       ELSE 1 END))"""
+    if candidates is not None:
+        return c.execute(sql + " AND b.id IN (SELECT value FROM json_each(?))",
+                         (scope, _j(list(candidates))))
+    if target:
+        return c.execute(sql + " AND b.id=?", (scope, target))
+    return c.execute(sql + " ORDER BY b.id", (scope,))
+
+
+def active_belief_in_scope(belief_id, scope):
+    with closing(_ro_db()) as c:
+        return bool(_scoped_beliefs(c, scope, belief_id).fetchone())
+
+
+def active_belief_texts(scope):
+    """Use the same evidence and scope checks as explicit supersession."""
+    with closing(_ro_db()) as c:
+        return {row['id']: row['proposition'] for row in _scoped_beliefs(c, scope)}
+
+
+def _append_revision(c, row, new, reason, eids, now):
+    rid = "brev_" + _sha(row["id"], now, row["proposition"], new)
+    c.execute("INSERT INTO belief_revision(id,belief_id,old_text,new_text,"
+              "reason,event_ids,ts) VALUES(?,?,?,?,?,?,?)",
+              (rid, row["id"], row["proposition"], new[:400],
+               str(reason or "")[:200], _j(eids), now))
+    return rid
+
+
+def _write_spans(c, bid, spans, now):
+    # 证据 quote 不截断，保留逐字核验所需的完整 offset。
+    for span in spans:
+        c.execute("INSERT OR IGNORE INTO claim_span"
+                  "(belief_id,event_id,quote,span_start,span_end,source_revision,"
+                  "match_kind,subject_ref,subject_basis,ts) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                  (bid, str(span['event_id']), str(span.get('quote') or ''),
+                   int(span.get('span_start') or 0), int(span.get('span_end') or 0),
+                   str(span.get('source_revision') or '')[:40],
+                   str(span.get('match_kind') or 'model_quote')[:16],
+                   str(span.get('subject_ref') or '')[:40],
+                   str(span.get('subject_basis') or '')[:24], now))
+
+
 def revise_belief(belief_id, new_text, reason="", evidence=(), confidence=None,
-                  ts=None):
+                  ts=None, *, scope=None, spans=(), source=None):
     """修订一条信念。旧文本进历史，绝不原地覆盖。
 
     这是「什么改变了你的想法」能回答得出来的唯一原因：
     变了什么、为什么变、依据哪几件事，都留在这里。
     """
     new = str(new_text or "").strip()
-    if not new:
+    if not new or not belief_id:
         return ""
     now = _now(ts)
     eids = [str(x) for x in (evidence or []) if str(x or "").strip()]
     try:
-        with closing(_db()) as c:
-            row = c.execute("SELECT * FROM belief WHERE id=?", (str(belief_id),)).fetchone()
+        with _transaction() as c:
+            if scope is not None:
+                row = _scoped_beliefs(c, scope, belief_id).fetchone()
+            else:
+                row = c.execute(f"SELECT * FROM belief b WHERE b.id=? AND {ACTIVE_BELIEF_SQL}",
+                                (belief_id,)).fetchone()
             if not row:
                 return ""
-            rid = "brev_" + _sha(belief_id, now, new[:40])
-            c.execute("INSERT INTO belief_revision(id,belief_id,old_text,new_text,"
-                      "reason,event_ids,ts) VALUES(?,?,?,?,?,?,?)",
-                      (rid, str(belief_id), str(row["proposition"]), new[:400],
-                       str(reason or "")[:200], _j(eids), now))
-            c.execute("UPDATE belief SET proposition=?, last_ts=?, confidence=?"
+            if source == ASSISTANT_INFERENCE and row['source'] != ASSISTANT_INFERENCE:
+                raise BeliefUpdateError("unverified_revision")
+            rid = _append_revision(c, row, new, reason, eids, now)
+            if eids:
+                c.execute("UPDATE belief_evidence SET relation=? WHERE belief_id=? AND relation='support'",
+                          ("history:" + rid, belief_id))
+            c.execute("UPDATE belief SET proposition=?, last_ts=?, confidence=?, source=COALESCE(?,source)"
                       " WHERE id=?",
                       (new[:400], now,
                        None if confidence is None else float(confidence),
-                       str(belief_id)))
+                       source, str(belief_id)))
             for eid in eids:
                 c.execute("INSERT OR IGNORE INTO belief_evidence"
                           "(belief_id,event_id,relation,weight,ts) VALUES(?,?,?,?,?)",
                           (str(belief_id), eid, "support", 1.0, now))
-            c.commit()
+            if scope is not None and not _scoped_beliefs(c, scope, belief_id).fetchone():
+                raise BeliefUpdateError("invalid_revision_source")
+            _write_spans(c, belief_id, spans, now)
             return rid
+    except BeliefUpdateError:
+        raise
     except Exception as e:
         print("[认知] 信念修订失败 " + type(e).__name__, flush=True)
         return ""
@@ -1078,7 +867,7 @@ def active_goals(limit=10):
         if c is None:
             return []
         with closing(c):
-            rows = c.execute("SELECT * FROM goal WHERE status='active' "
+            rows = c.execute(f"SELECT * FROM goal WHERE status='active' AND {VALID_GOAL_SQL} "
                              "ORDER BY created DESC LIMIT ?", (int(limit),)).fetchall()
             return [dict(r) for r in rows]
     except Exception:
@@ -1268,31 +1057,29 @@ def import_legacy(rows, self_view="", dry_run=False):
                 continue
             kind = kind_map.get(str((r or {}).get("kind") or ""), "legacy")
             ts = float((r or {}).get("ts") or 0) or None
+            if dry_run:
+                added += 1
+                continue
             if kind == "experience_text":
                 # 旧「经历」只有一句话，没有对应事件 —— 记为 legacy 事件本身，
                 # 不当成已核实的经历
-                added += 1
-                if dry_run:
-                    continue
                 eid = record_event("legacy_note", ts=ts, source="legacy",
                                    payload={"text": text[:200], "kind": "experiences"},
                                    dedupe="legacy:exp:" + text[:80])
-                if eid:
-                    with closing(_db()) as c2:
-                        c2.execute("INSERT OR IGNORE INTO episode(id,ts,summary,"
-                                   "event_ids,perspective,is_legacy) VALUES(?,?,?,?,?,1)",
-                                   ("epi_" + _sha("legacy", text[:60]),
-                                    float(ts or 0), text[:400], _j([eid]), "self"))
-                        c2.commit()
-                continue
+                if not eid:
+                    return {"ok": False, "added": added, "error": "event_write_failed"}
+                with closing(_db()) as c2:
+                    c2.execute("INSERT OR IGNORE INTO episode(id,ts,summary,"
+                               "event_ids,perspective,is_legacy) VALUES(?,?,?,?,?,1)",
+                               ("epi_" + _sha("legacy", text[:60]),
+                                float(ts or 0), text[:400], _j([eid]), "self"))
+                    c2.commit()
+            elif not add_belief(text, confidence=None, source="legacy", is_legacy=True, ts=ts):
+                return {"ok": False, "added": added, "error": "belief_write_failed"}
             added += 1
-            if dry_run:
-                continue
-            add_belief(text, confidence=None, source="legacy",
-                       is_legacy=True, ts=ts)
         if self_view and str(self_view).strip() and not dry_run:
-            note_self_view(str(self_view).strip(), reason="legacy import",
-                           ts=None)
+            if not note_self_view(str(self_view).strip(), reason="legacy import"):
+                return {"ok": False, "added": added, "error": "self_view_write_failed"}
         if not dry_run:
             with closing(_db()) as c:
                 c.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
@@ -1561,7 +1348,8 @@ def retract_evidence(event_id, reason):
             c.execute('INSERT OR IGNORE INTO cognition_invalidation VALUES(?,?,?)',
                       ('goal', row['id'], event_id))
         c.execute("UPDATE belief SET status='invalidated', confidence=NULL WHERE id IN "
-                  "(SELECT belief_id FROM belief_evidence WHERE event_id=?)", (event_id,))
+                  "(SELECT belief_id FROM belief_evidence WHERE event_id=? "
+                  "AND relation NOT LIKE 'history:%')", (event_id,))
     # Append new consumed-state versions, never edit historical layer contents.
     # Repeating a retraction also repairs a previously interrupted refresh.
     for layer in ('personality', 'identity'):
@@ -1631,10 +1419,14 @@ def evidence_valid(kind, object_id):
                                   '(SELECT 1 FROM evidence_retraction WHERE event_id=event.id)',
                                   (object_id,)).fetchone())
         if kind == 'belief':
-            return bool(c.execute("SELECT 1 FROM belief WHERE id=? AND status='active'",
+            return bool(c.execute(f"SELECT 1 FROM belief b WHERE id=? AND {ACTIVE_BELIEF_SQL}",
                                   (object_id,)).fetchone())
         if kind not in ('episode', 'commitment', 'self_view_rev', 'action', 'goal'):
             return False
+        if kind in ('commitment', 'goal'):
+            valid = VALID_COMMITMENT_SQL if kind == 'commitment' else VALID_GOAL_SQL
+            return bool(c.execute(f"SELECT 1 FROM {kind} WHERE id=? AND {valid}",
+                                  (object_id,)).fetchone())
         if not c.execute('SELECT 1 FROM ' + kind + ' WHERE id=?', (object_id,)).fetchone():
             return False
         return not bool(c.execute('SELECT 1 FROM cognition_invalidation WHERE kind=? '
@@ -1666,276 +1458,10 @@ def stats():
     return out
 
 
-# ── M06：单一认知写入事务（只新增，不改上面任何函数） ─────────────
-def write_cognition_transaction(plan):
-    """M06：在一个连接、一个 BEGIN IMMEDIATE 事务里写入多个认知对象。
 
-    现有显式 API（add_belief/record_episode/…）各自开连接各自 commit，
-    多对象写入中途失败会留下半条信念/半套证据。本函数是统一写入入口
-    （cognition_writer.commit）的事务辅助：plan 里的对象要么全部落账，
-    要么任一失败由 _transaction() 整体回滚。它不替代也不修改任何现有
-    函数——旧写入器保持原样，改线接管是 M07/M08 的范围（§3.3 旁路建内核）。
-
-    plan（dict，ts 加至少一个对象；未知键直接报错，不静默忽略）：
-      ts         写入时间戳，同一事务所有行共用同一时间
-      belief     {object_id, proposition, subject_ref, confidence, source, spans[]}
-                 spans 必须非空：没有逐命题原句来源就不写已核验信念
-                 （M02/X04）；belief_evidence 由 spans 反推，绝不收整窗事件。
-      episode    {object_id, summary, event_ids[], perspective, ts(可选,发生时间)}
-      commitment {object_id, to_qq, text, due_ts, event_ids[]}
-      candidate  {restatement, kind, subject_ref, decision(deferred/rejected),
-                  reasons[], evidence[], source_session, visibility,
-                  candidate_confidence}
-
-    幂等沿用现有口径：belief/episode/commitment 用 object_id 派生稳定 ID
-    + INSERT OR IGNORE（与 episode/commitment/goal 的内容派生 ID 同一模式），
-    同一候选重复提交不堆垃圾；claim_candidate 复用 quarantine_claim 的
-    文本+类型+判定 dedupe 键，与旧路径写下的候选也互相去重。
-
-    人物解析复用 person_id 的 SQL，但在事务内同一连接上执行：直接调
-    person_id() 会开第二条连接，与 BEGIN IMMEDIATE 互相锁死。per_* 稳定
-    ID 原样使用，不为它补建 person 行（X13/X15 的保守口径）。
-
-    返回 {对象类型: id}。失败原样抛异常（此时已整体回滚）：沉默的写入
-    路径视为故障，调用方必须能听见是哪一步关了门。
-    """
-    if not isinstance(plan, dict):
-        raise ValueError('cognition plan must be a dict')
-    known = ('belief', 'episode', 'commitment', 'candidate')
-    if not any(plan.get(k) is not None for k in known):
-        raise ValueError('cognition plan carries no object')
-    for key in plan:
-        if key not in known + ('ts',):
-            raise ValueError('unknown cognition plan key: %s' % key)
-    now = _now(plan.get('ts'))
-    out = {}
-    with _transaction() as c:
-        def person(ref):
-            # 与 person_id 相同的 upsert，但在本事务的连接上执行。
-            ref = str(ref or '').strip()
-            if ref.startswith('per_'):
-                return ref
-            if not ref.isdigit():
-                return ''
-            pid = 'per_' + _sha(ref)
-            row = c.execute('SELECT aliases FROM person WHERE id=?', (pid,)).fetchone()
-            aliases = _uj(row['aliases'], []) if row else []
-            c.execute(
-                'INSERT INTO person(id,qq,aliases,first_seen,last_seen) VALUES(?,?,?,?,?) '
-                'ON CONFLICT(id) DO UPDATE SET aliases=excluded.aliases, last_seen=excluded.last_seen',
-                (pid, ref, _j(aliases), now, now))
-            return pid
-
-        belief = plan.get('belief')
-        if belief is not None:
-            prop = str(belief.get('proposition') or '').strip()
-            ident = str(belief.get('object_id') or '').strip()
-            spans = [s for s in (belief.get('spans') or [])
-                     if isinstance(s, dict) and s.get('event_id')]
-            if not prop or not ident or not spans:
-                raise ValueError('verified belief requires object_id, proposition and spans')
-            bid = 'bel_' + _sha(ident)
-            confidence = belief.get('confidence')
-            c.execute("INSERT OR IGNORE INTO belief(id,proposition,subject_qq,"
-                      "confidence,status,source,first_ts,last_ts,is_legacy) "
-                      "VALUES(?,?,?,?,?,?,?,?,?)",
-                      (bid, prop[:400], person(belief.get('subject_ref')),
-                       None if confidence is None else float(confidence),
-                       'active', str(belief.get('source') or '')[:24], now, now, 0))
-            linked, seen = [], set()
-            for span in spans:
-                eid = str(span['event_id'])
-                if eid not in seen:
-                    seen.add(eid)
-                    linked.append(eid)
-            for eid in linked:
-                c.execute("INSERT OR IGNORE INTO belief_evidence"
-                          "(belief_id,event_id,relation,weight,ts) "
-                          "VALUES(?,?,?,?,?)", (bid, eid, 'support', 1.0, now))
-            # 证据 quote 不截断：offset 是全长口径，截了 quote 就成
-            # 无法逐字复核的假证据（V01-D2）。
-            for span in spans:
-                c.execute("INSERT OR IGNORE INTO claim_span"
-                          "(belief_id,event_id,quote,span_start,span_end,source_revision,"
-                          "match_kind,subject_ref,subject_basis,ts) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                          (bid, str(span['event_id']), str(span.get('quote') or ''),
-                           int(span.get('span_start') or 0), int(span.get('span_end') or 0),
-                           str(span.get('source_revision') or '')[:40],
-                           str(span.get('match_kind') or 'model_quote')[:16],
-                           str(span.get('subject_ref') or '')[:40],
-                           str(span.get('subject_basis') or '')[:24], now))
-            out['belief'] = bid
-
-        episode = plan.get('episode')
-        if episode is not None:
-            summ = str(episode.get('summary') or '').strip()
-            ident = str(episode.get('object_id') or '').strip()
-            eids = [str(x) for x in (episode.get('event_ids') or []) if str(x or '').strip()]
-            if not summ or not ident or not eids:
-                raise ValueError('episode requires object_id, summary and real events')
-            pid = 'epi_' + _sha(ident)
-            occurred = episode.get('ts')
-            c.execute("INSERT OR IGNORE INTO episode(id,ts,summary,event_ids,"
-                      "perspective,is_legacy) VALUES(?,?,?,?,?,?)",
-                      (pid, now if occurred is None else float(occurred), summ[:400],
-                       _j(eids), str(episode.get('perspective') or 'self')[:12], 0))
-            out['episode'] = pid
-
-        commitment = plan.get('commitment')
-        if commitment is not None:
-            text = str(commitment.get('text') or '').strip()
-            ident = str(commitment.get('object_id') or '').strip()
-            if not text or not ident:
-                raise ValueError('commitment requires object_id and text')
-            cid = 'cmt_' + _sha(ident)
-            due = commitment.get('due_ts')
-            c.execute("INSERT OR IGNORE INTO commitment(id,to_qq,text,due_ts,status,"
-                      "created,event_ids) VALUES(?,?,?,?,?,?,?)",
-                      (cid, person(commitment.get('to_qq')), text[:300],
-                       None if due is None else float(due), 'open', now,
-                       _j([str(x) for x in (commitment.get('event_ids') or []) if x])))
-            out['commitment'] = cid
-
-        candidate = plan.get('candidate')
-        if candidate is not None:
-            text = str(candidate.get('restatement') or '').strip()
-            if not text:
-                raise ValueError('candidate requires restatement')
-            verdict = candidate.get('decision')
-            if verdict not in ('deferred', 'rejected'):
-                raise ValueError('candidate decision must be deferred or rejected')
-            kind = str(candidate.get('kind') or '')[:24]
-            key = _sha(text[:80], kind, verdict)
-            cid = 'clc_' + key
-            visibility = candidate.get('visibility')
-            confidence = candidate.get('candidate_confidence')
-            c.execute("INSERT OR IGNORE INTO claim_candidate"
-                      "(id,restatement,kind,subject_ref,decision,reasons,evidence,"
-                      "source_session,visibility,candidate_confidence,state,created,dedupe) "
-                      "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                      (cid, text[:400], kind, str(candidate.get('subject_ref') or '')[:40],
-                       verdict, _j([str(r) for r in (candidate.get('reasons') or []) if r]),
-                       _j([dict(e) for e in (candidate.get('evidence') or []) if isinstance(e, dict)]),
-                       str(candidate.get('source_session') or '')[:80],
-                       visibility if visibility in ('private', 'group', 'public') else 'private',
-                       None if confidence is None else float(confidence),
-                       'pending_review', now, key))
-            out['candidate'] = cid
-    return out
-
-
-# ── M05：派生失效传播事务（只新增，不改上面任何函数） ─────────────
-def write_invalidation_transaction(plan):
-    """M05：修正记录 + 依赖边 + 失效状态 + epoch 推进，一个事务落账。
-
-    计算在 invalidation_dag.propagate（纯函数）里完成；本函数只负责把
-    计划原子写入：要么全部落账，要么整体回滚，绝不留下「写了失效表、
-    epoch 没推进」或「推进了 epoch、快照没发布」的半截状态（§20.5 第5条）。
-
-    plan（dict；未知键直接报错）：
-      ts              写入时间戳
-      expected_epoch  计算计划时读到的 epoch；与账本当前值不符立即拒绝
-                      （乐观并发：两个提交撞车时后到者必须重算，不许
-                      拿旧计划覆盖新失效）
-      edges           新注册的 derived→source 边列表；逐条过环检查，
-                      任何一条被拒就整体回滚
-      corrections     correction() 产出的不可变记录；同 ID 幂等不重写
-      propagation     propagate() 的完整计划；有 corrections 时必填，
-                      且其 epoch 必须恰好等于 expected_epoch+1
-
-    只注册边（无 corrections）不推进 epoch。返回 {epoch, edges_added,
-    correction_ids, affected}。失败原样抛异常（此时已整体回滚）。
-    """
-    import invalidation_dag as dag
-    if not isinstance(plan, dict):
-        raise ValueError('invalidation plan must be a dict')
-    known = ('ts', 'expected_epoch', 'edges', 'corrections', 'propagation')
-    for key in plan:
-        if key not in known:
-            raise ValueError('unknown invalidation plan key: %s' % key)
-    edges = [e for e in (plan.get('edges') or []) if isinstance(e, dict)]
-    corrections = [c for c in (plan.get('corrections') or []) if isinstance(c, dict)]
-    propagation = plan.get('propagation')
-    if not edges and not corrections:
-        raise ValueError('invalidation plan carries no edge or correction')
-    if corrections and not isinstance(propagation, dict):
-        raise ValueError('corrections require a propagation plan')
-    now = _now(plan.get('ts'))
-    with _transaction() as c:
-        row = c.execute("SELECT value FROM meta WHERE key='validity_epoch'").fetchone()
-        try:
-            current = int(row['value']) if row else 0
-        except (TypeError, ValueError):
-            current = 0
-        expected = plan.get('expected_epoch')
-        if expected is None:
-            if corrections:
-                raise ValueError('corrections require expected_epoch')
-            expected = current
-        if int(expected) != current:
-            raise ValueError('epoch_conflict: plan expected %s, ledger at %s'
-                             % (expected, current))
-        combined = [dict(r) for r in c.execute(
-            'SELECT derived_id,source_id,derived_kind,source_kind,basis FROM derivation_edge')]
-        for edge in edges:
-            checked = dag.check_edge(combined, edge.get('derived_id'), edge.get('source_id'),
-                                     edge.get('derived_kind', ''), edge.get('source_kind', ''))
-            if not checked['ok']:
-                raise ValueError('edge rejected: %s (%s -> %s)'
-                                 % (checked['reason'], edge.get('derived_id'), edge.get('source_id')))
-            combined.append(edge)
-            c.execute('INSERT OR IGNORE INTO derivation_edge'
-                      '(derived_id,source_id,derived_kind,source_kind,basis,ts) '
-                      'VALUES(?,?,?,?,?,?)',
-                      (str(edge.get('derived_id') or ''), str(edge.get('source_id') or ''),
-                       str(edge.get('derived_kind') or '')[:24],
-                       str(edge.get('source_kind') or '')[:24],
-                       str(edge.get('basis') or '')[:40], now))
-        for rec in corrections:
-            if rec.get('kind') not in dag.CORRECTION_KINDS:
-                raise ValueError('unknown correction kind: %s' % rec.get('kind'))
-            if not str(rec.get('target_id') or '').strip() or not str(rec.get('reason') or '').strip():
-                raise ValueError('correction requires target_id and reason')
-            c.execute('INSERT OR IGNORE INTO correction_record'
-                      '(id,kind,target_id,reason,scope,new_revision_id,ts) '
-                      'VALUES(?,?,?,?,?,?,?)',
-                      (str(rec.get('correction_id') or ''), rec['kind'],
-                       str(rec['target_id']), str(rec['reason']),
-                       str(rec.get('scope') or ''), str(rec.get('new_revision_id') or ''),
-                       float(rec.get('ts') or now)))
-        new_epoch = current
-        affected = []
-        if corrections:
-            new_epoch = current + 1
-            if int(propagation.get('epoch', -1)) != new_epoch:
-                raise ValueError('propagation epoch mismatch: plan says %s, transaction would write %s'
-                                 % (propagation.get('epoch'), new_epoch))
-            for entry in (propagation.get('affected') or []):
-                if not isinstance(entry, dict) or not str(entry.get('object_id') or '').strip():
-                    raise ValueError('propagation entry requires object_id')
-                if entry.get('status') not in dag.OBJECT_STATUSES:
-                    raise ValueError('unknown object status: %s' % entry.get('status'))
-                c.execute('INSERT INTO object_validity_state'
-                          '(object_id,status,reasons,remaining_supports,revoked_scopes,epoch,updated) '
-                          'VALUES(?,?,?,?,?,?,?) '
-                          'ON CONFLICT(object_id) DO UPDATE SET status=excluded.status, '
-                          'reasons=excluded.reasons, remaining_supports=excluded.remaining_supports, '
-                          'revoked_scopes=excluded.revoked_scopes, epoch=excluded.epoch, '
-                          'updated=excluded.updated',
-                          (str(entry['object_id']), entry['status'],
-                           _j([str(r) for r in (entry.get('reasons') or [])]),
-                           _j([str(s) for s in (entry.get('remaining_supports') or [])]),
-                           _j([str(s) for s in (entry.get('revoked_scopes') or [])]),
-                           new_epoch, now))
-                affected.append({'object_id': str(entry['object_id']), 'status': entry['status']})
-            c.execute("INSERT INTO meta(key,value) VALUES('validity_epoch',?) "
-                      "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(new_epoch),))
-            snapshot = propagation.get('snapshot') or {}
-            c.execute('INSERT OR IGNORE INTO invalidation_snapshot'
-                      '(epoch,snapshot_id,correction_ids,payload,ts) VALUES(?,?,?,?,?)',
-                      (new_epoch, str(snapshot.get('snapshot_id') or ''),
-                       _j([str(x) for x in (snapshot.get('correction_ids') or [])]),
-                       _j(snapshot), now))
-    return {'epoch': new_epoch, 'edges_added': len(edges),
-            'correction_ids': [str(r.get('correction_id') or '') for r in corrections],
-            'affected': affected}
+from self_model_tx import (  # noqa: E402
+    _available_belief_id,
+    _belief_targets,
+    write_cognition_transaction,
+    write_invalidation_transaction,
+)

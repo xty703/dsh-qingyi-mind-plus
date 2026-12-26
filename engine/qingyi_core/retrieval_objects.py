@@ -110,14 +110,15 @@ def _degradation(store, reason, detail=''):
 # ── 各库适配器：原始资产仍由原模块持有，这里只做只读投影 ──────────
 
 
-def _cognition_items(ctx, *, candidate_query=None):
+def _cognition_items(ctx, *, candidate_query=None, belief_ids=None):
     path = os.getenv('MIND_DB_PATH') or os.path.join(_persona_root(), 'cognition.db')
     if not os.path.isfile(path):
         return [], _degradation('cognition', 'absent')
     try:
         import self_model
         rows = self_model.retrieval_beliefs(
-            limit=_budget(ctx), query='' if candidate_query is None else candidate_query, strict=True)
+            limit=_budget(ctx), query='' if candidate_query is None else candidate_query,
+            strict=True, belief_ids=belief_ids)
     except Exception as exc:
         return [], _degradation('cognition', 'unreadable', type(exc).__name__)
     items = []
@@ -127,7 +128,7 @@ def _cognition_items(ctx, *, candidate_query=None):
         legacy = bool(row.get('is_legacy'))
         sessions = row.get('source_sessions') or []
         # legacy 保留自己的未知身份，不用新来源洗成已证实（§20.3）。
-        epistemic = 'inferred' if legacy or not spans else 'reported'
+        epistemic = self_model.belief_epistemic_kind(row, spans)
         items.append(_item(
             row['id'], 'belief', 'cognition', row.get('proposition'),
             revision=_sha(row.get('proposition'), row.get('last_ts')),
@@ -142,7 +143,7 @@ def _cognition_items(ctx, *, candidate_query=None):
                              'match_kind': s['match_kind']} for s in spans],
             legacy=legacy,
             validity='invalidated' if row.get('invalidated') else ('valid' if refs else 'unknown'),
-            match={'clues': ['belief'], 'score_parts': {'grounded': 1.0 if spans else 0.0}}))
+            match={'clues': ['belief'], 'score_parts': {'grounded': float(epistemic != 'inferred')}}))
     return items, None
 
 
@@ -333,7 +334,7 @@ _ADAPTERS = {'cognition': _cognition_items, 'persona': _persona_items,
 
 
 def _active_stores():
-    """单库独立部署默认仅启 cognition；若接入多库扩展可通过 QINGYI_RETRIEVAL_STORES 指定。"""
+    """单库部署默认仅查 cognition；如需扩展可通过 QINGYI_RETRIEVAL_STORES 指定。"""
     raw = str(os.getenv('QINGYI_RETRIEVAL_STORES') or '').strip()
     if raw:
         picked = tuple(s.strip() for s in raw.split(',') if s.strip() in _ADAPTERS)
@@ -377,8 +378,7 @@ def scope_allows(item, ctx):
     if not allowed or not session:
         return False
     sessions = item.get('source_sessions') or [session]
-    if not all(any(source == scope or source.startswith(scope.rstrip(':') + ':')
-                   for scope in allowed) for source in sessions):
+    if not all(source in allowed for source in sessions):
         return False
     recipient = str(ctx.get('recipient_scope') or '')
     # 私聊来源不能因为被摘成「公开风格」就转述给群受众。
@@ -403,7 +403,8 @@ def hard_filter(items, ctx):
         dropped[reason] = dropped.get(reason, 0) + 1
 
     for item in items:
-        if item.get('validity') == 'invalidated':
+        if item.get('validity') in ('invalidated', 'superseded') or (
+                item.get('object_kind') == 'belief' and not item.get('current', True)):
             drop('invalidated')
             continue
         if not scope_allows(item, ctx):

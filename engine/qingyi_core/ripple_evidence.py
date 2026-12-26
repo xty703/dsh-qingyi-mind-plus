@@ -240,8 +240,11 @@ def render_evidence(resolved, *, items=None, seeds=None, context=None,
                                     'verdict': record.get('verdict'),
                                     'left_id': left, 'right_id': right})
 
-    # 预算：先按条目上限截（按 scene_key, object_id 稳定序），再按场景上限截。
-    ordered_entries = sorted(renderable, key=lambda e: (_scene_key(e), e['object_id']))
+    # 先保留已裁决的种子，再按场景稳定序补入联想项，避免扩散挤掉首条事实。
+    seed_rank = {s['object_id']: i for i, s in enumerate(seeds or [])
+                 if isinstance(s, dict) and s.get('object_id')}
+    ordered_entries = sorted(renderable, key=lambda e: (
+        seed_rank.get(e['object_id'], len(seed_rank)), _scene_key(e), e['object_id']))
     kept = ordered_entries[:max_entries]
     budget_drops = [{'object_id': e['object_id'], 'category': 'budget',
                      'reason_code': BUDGET_REASON, 'detail': 'max_entries'}

@@ -293,12 +293,17 @@ def _collect_goals(goals, states, epoch, scope, excluded):
                              'reason_code': 'goal_not_active'})
             continue
         parsed.append((oid, text, raw))
+
+    def goal_key(item):
+        oid, _, raw = item
+        created = raw.get('created')
+        return (-created if _number(created) else math.inf, oid)
+
     built = []
-    for oid, text, raw in _unique_by_oid(parsed):
+    for oid, text, raw in sorted(_unique_by_oid(parsed), key=goal_key):
         if not _gate(oid, 'goal', states, epoch, scope, excluded):
             continue
         built.append(_goal_entry(oid, text, raw, epoch))
-    built.sort(key=lambda pair: pair[0]['object_id'])
     return built
 
 

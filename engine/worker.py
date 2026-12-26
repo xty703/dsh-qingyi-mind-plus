@@ -36,7 +36,7 @@ _ENGINE_DIR = str(Path(__file__).resolve().parent)
 if _ENGINE_DIR not in sys.path:
     sys.path.insert(0, _ENGINE_DIR)
 
-from mind_service import MindService  # noqa: E402
+from mind_service import HANDOFF_MAX_CHARS, HANDOFF_MAX_TURNS, MindService  # noqa: E402
 
 
 def _dispatch(svc: MindService, op: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -45,17 +45,32 @@ def _dispatch(svc: MindService, op: str, params: dict[str, Any]) -> dict[str, An
         return {"ok": True, "pong": True, "db_path": svc.db_path}
     if op == "stats":
         return svc.stats()
+    if op == "recall_for_tool":
+        return svc.recall_for_tool(
+            str(p.get("body") or ""), session_scope=svc.session_scope,
+            exclude_ids=p.get("exclude_ids") or (),
+        )
     if op == "prepare_context":
         return svc.prepare_context(
             str(p.get("user_text") or ""),
             session_scope=p.get("session_scope"),
             session_id=p.get("session_id"),
+            handoff_turns=int(p.get("handoff_turns", HANDOFF_MAX_TURNS)),
+            same_session_exclude_recent_turns=p.get("same_session_exclude_recent_turns"),
+            handoff_chars=int(p.get("handoff_chars", HANDOFF_MAX_CHARS)),
+            user_received_at=p.get("user_received_at"),
+            query_hints=p.get("query_hints"),
+            compressed=p.get("compressed") is True,
+            request_turn=p.get("request_turn"),
+            consume_handoff=bool(p.get("consume_handoff", True)),
             now=p.get("now"),
             recall_budget=int(p.get("recall_budget", 4)),
             attention_budget=int(p.get("attention_budget", 4)),
             max_chars=int(p.get("max_chars", 1500)),
             include_emotion=bool(p.get("include_emotion", True)),
             apply_session_cooldown=bool(p.get("apply_session_cooldown", True)),
+            compact_recall=bool(p.get("compact_recall", False)),
+            seen_attention_ids=tuple(p.get("seen_attention_ids") or ()),
         )
     if op == "record_turn":
         return svc.record_turn(
@@ -64,6 +79,8 @@ def _dispatch(svc: MindService, op: str, params: dict[str, Any]) -> dict[str, An
             session_scope=p.get("session_scope"),
             session_id=p.get("session_id"),
             turn_id=p.get("turn_id"),
+            prewrite_only=bool(p.get("prewrite_only")),
+            user_received_at=p.get("user_received_at"),
             now=p.get("now"),
             source=str(p.get("source") or "dsh_chat"),
         )
@@ -72,6 +89,7 @@ def _dispatch(svc: MindService, op: str, params: dict[str, Any]) -> dict[str, An
             str(p.get("query") or ""),
             session_scope=p.get("session_scope"),
             exclude_session_id=p.get("exclude_session_id") or p.get("session_id"),
+            same_session_exclude_recent_turns=p.get("same_session_exclude_recent_turns"),
             budget=int(p.get("budget", 5)),
             max_chars=int(p.get("max_chars", 1600)),
             now=p.get("now"),
@@ -79,13 +97,14 @@ def _dispatch(svc: MindService, op: str, params: dict[str, Any]) -> dict[str, An
     if op == "commit_belief":
         return svc.commit_belief(
             str(p.get("proposition") or ""),
+            supersedes_id=str(p.get("supersedes_id") or ""),
             quote=str(p.get("quote") or ""),
             source_event_id=str(p.get("source_event_id") or ""),
             source_text=str(p.get("source_text") or ""),
             subject_ref=str(p.get("subject_ref") or ""),
             epistemic_type=str(p.get("epistemic_type") or "reported"),
             session_scope=p.get("session_scope"),
-            source=str(p.get("source") or "mind_tool"),
+            source=str(p.get("source") or "ali_tool"),
             occurred_at=p.get("occurred_at"),
             now=p.get("now"),
         )
@@ -94,6 +113,7 @@ def _dispatch(svc: MindService, op: str, params: dict[str, Any]) -> dict[str, An
             str(p.get("belief_id") or ""),
             str(p.get("new_text") or ""),
             str(p.get("reason") or ""),
+            quote=str(p.get("quote") or ""),
             source_event_id=str(p.get("source_event_id") or ""),
             source_text=str(p.get("source_text") or ""),
             session_scope=p.get("session_scope"),
@@ -102,6 +122,7 @@ def _dispatch(svc: MindService, op: str, params: dict[str, Any]) -> dict[str, An
     if op == "explain_belief":
         return svc.explain_belief(
             str(p.get("query") or p.get("belief_id") or ""),
+            session_scope=p.get('session_scope'),
             limit=int(p.get("limit", 5)),
         )
     if op == "add_commitment":
@@ -112,7 +133,7 @@ def _dispatch(svc: MindService, op: str, params: dict[str, Any]) -> dict[str, An
             source_event_id=str(p.get("source_event_id") or ""),
             source_text=str(p.get("source_text") or ""),
             session_scope=p.get("session_scope"),
-            source=str(p.get("source") or "mind_tool"),
+            source=str(p.get("source") or "ali_tool"),
             now=p.get("now"),
         )
     if op == "add_goal":
@@ -161,13 +182,15 @@ def main() -> int:
         _PROTO_OUT = sys.stdout
         sys.stdout = sys.stderr
 
-    default_db = os.getenv("MIND_DB_PATH") or str(Path(__file__).resolve().parent.parent / "data" / "mind.sqlite")
+    default_db = os.getenv("MIND_DB_PATH", "").strip()
     parser = argparse.ArgumentParser(description="Qingyi-Mind stdio NDJSON worker")
     parser.add_argument("--db", default=default_db, help="SQLite database path")
     parser.add_argument("--scope", default="private:default", help="Default session scope")
     parser.add_argument("--once", default="", help="Run a single JSON request ('-' to read from stdin) and exit")
     args = parser.parse_args()
 
+    if not args.db or not Path(args.db).is_absolute() or Path(args.db).is_dir():
+        parser.error("需要显式指定有效的绝对数据库路径 --db")
     svc = MindService(args.db, session_scope=args.scope)
 
     if args.once:
@@ -183,6 +206,12 @@ def main() -> int:
     _write_json({"ready": True, "db_path": svc.db_path, "continuity_ok": svc._continuity_ok})
     # 握手后再异步预热旁路向量模型与索引矩阵，不阻塞启动超时门
     svc.warmup_vector_async()
+    index = None
+    try:
+        import self_model
+        index = self_model.start_event_index()
+    except Exception:
+        pass  # SQL remains available.
 
     for raw_line in sys.stdin:
         line = raw_line.strip()
@@ -209,6 +238,8 @@ def main() -> int:
                     "trace": traceback.format_exc(limit=3),
                 }
             )
+    if index:
+        index.close()
     return 0
 
 

@@ -69,8 +69,52 @@ def stopwords():
 # 各切一遍），而 jieba.cut 是这段预处理里唯一明显的 CPU 成本。按原串缓存，
 # 命中就跳过切词；返回副本，避免调用方就地改动污染缓存。
 _TOK_CACHE = {}
+_TOK_CNT_CACHE = {}
 _CW_CACHE = {}
 _CACHE_MAX = 4096
+
+
+def token_counts(text):
+    """与 tokens(text) 完全同口径的词频字典 {token: tf}，供 BM25 TF 饱和与长度归一化使用。"""
+    t = str(text or "")
+    if not t:
+        return {}
+    cached = _TOK_CNT_CACHE.get(t)
+    if cached is not None:
+        return dict(cached)
+    stop = stopwords()
+    counts = {}
+
+    jb = jieba_mod()
+    if jb is not None:
+        for w in jb.cut(t):
+            w = str(w).strip()
+            if not w or w in stop:
+                continue
+            if not _WORD_CHAR_RE.search(w):
+                continue
+            if len(w) == 1 and not _ASCII1_RE.match(w):
+                continue
+            tok = w if _ASCII1_RE.match(w) else w.lower()
+            counts[tok] = counts.get(tok, 0) + 1
+
+    for seg in _CJK_RE.findall(t):
+        if len(seg) == 1:
+            counts[seg] = counts.get(seg, 0) + 1
+        for k in range(len(seg) - 1):
+            bg = seg[k:k + 2]
+            if bg not in stop:
+                counts[bg] = counts.get(bg, 0) + 1
+
+    for w in _LATIN_RE.findall(t):
+        lw = w.lower()
+        if lw not in stop:
+            counts[lw] = counts.get(lw, 0) + 1
+
+    if len(_TOK_CNT_CACHE) > _CACHE_MAX:
+        _TOK_CNT_CACHE.clear()
+    _TOK_CNT_CACHE[t] = counts
+    return dict(counts)
 
 
 def tokens(text):
@@ -163,7 +207,7 @@ def overlap(a, b):
 # ── 查询去壳与核心主题聚焦（向量路与词法路共用同一口径） ──────────────
 
 _QUERY_META_PREFIX_RE = re.compile(
-    r"^(?:(?:那|那么|然后|顺便|另外|请问|话说|对了|哎呀?|诶呀?|嗯|宝宝|老婆|老公|你|我|咱俩|咱们)[，,、\s]*)*"
+    r"^(?:(?:那|那么|然后|顺便|另外|请问|话说|对了|哎呀?|诶呀?|嗯|你|我|咱俩|咱们)[，,、\s]*)*"
     r"(?:还?记(?:不记)?得|记不?清|还?有印象|能不能?想起(?:来)?|知不知道|考(?:考)?你(?:一下)?|问你(?:一下|个事)?)"
     r"(?:(?:我|你|咱俩|咱们|他|她)[，,、\s]*)?"
 )
@@ -185,7 +229,7 @@ QUERY_FRAME_STOP_TERMS = frozenset({
     "什么", "那个", "这个", "一个", "一款", "一部", "一次", "一下", "一点",
     "特别", "非常", "真的", "最喜", "欢哪", "个电", "影吗", "游吗", "物吗",
     "略吗", "赌吗", "的哪", "的那", "我的", "你的", "让你", "叫你", "请问",
-    "话说", "对了", "宝宝", "老婆", "老公", "知道", "印象",
+    "话说", "对了", "知道", "印象",
 })
 
 # 泛化态度/动作意图词：保留语义信号，但区分度权重低于核心主题实体词
@@ -262,6 +306,41 @@ def query_terms_weighted(query):
         return weighted
     # 安全兜底：回退原始分词
     return {tok: 1.0 for tok in tokens(raw)}
+
+
+_GENERIC_NAMES = set("cli api http https www com cn qq dsh ai llm gpu cpu url json html app sdk mcp the and for you can how why is it in to of do that this model models 模型 项目 工具 服务 插件 接口 系统 软件".split())
+
+
+def query_names(query):
+    """Bound the number of literal probes independently of the 24 LIKE terms."""
+    names = []
+    for match in re.finditer(r"[a-z][a-z0-9_-]{1,39}|[「《“\x60]([^」》”\x60]{2,18})[」》”\x60]|反重力|清漪|深度求索|通义千问|豆包|文心一言|小米|华为|苹果", str(query).lower()):
+        name = match[1] or match[0]
+        if name not in _GENERIC_NAMES and name not in names:
+            names.append(name)
+    return sorted(names, key=lambda x: not x.isascii())[:2]
+
+
+def display_terms(query):
+    return list(dict.fromkeys(query_names(query) + query_core_terms(query, limit=24)))
+
+
+def recovery_terms(query):
+    if len(query.strip()) < 2:
+        return []
+    names = query_names(query)
+    if names:
+        return names
+    return [t for t in query_core_terms(query, limit=24)
+            if t not in _GENERIC_NAMES and not t.isascii() and t not in QUERY_SOFT_INTENT_TERMS
+            and t not in {"那个", "怎么", "为什么", "不能", "能不", "能调", "今天", "现在", "继续", "刚才"}]
+
+
+def recovery_match(text, terms):
+    raw = str(text or "").lower()
+    hits = [term for term in terms if term in raw]
+    return bool(hits and (any(t.isascii() or len(t) >= 3 for t in hits) or
+                          len(hits) >= min(2, len(terms))))
 
 
 def query_core_terms(query, *, limit=16):

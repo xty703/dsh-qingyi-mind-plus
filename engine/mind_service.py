@@ -10,22 +10,17 @@
   4. 情绪动力学（shadow-v2 指数半衰期衰减）+ 表达门（emotion_dynamics /
      emotion_replay_matrix / expression_plan）
 
-运行模式：
-  - 零外部依赖核心模式：纯 Python 3.10+ 标准库 + 单一独立 SQLite 认知账本（mind.sqlite）；
-  - 可选语义向量增强模式：安装可选依赖（numpy / onnxruntime / jieba）并配置本地 ONNX 模型后，
-    自动启用旁路零正文向量库（vectors.sqlite）与 RRF 多路融合检索；缺包或模型缺失时自动静默降级。
+全部基于 Python 3.12 标准库，零外部依赖，单一独立 SQLite 库（mind.sqlite）。
 """
 from __future__ import annotations
 
-import hashlib
 import json
-import math
 import os
 import re
 import sqlite3
 import sys
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -33,9 +28,10 @@ _CORE_DIR = str(Path(__file__).resolve().parent / "qingyi_core")
 if _CORE_DIR not in sys.path:
     sys.path.insert(0, _CORE_DIR)
 
-# 部署方如需补充自定义亲近词，可通过环境变量 EMOTION_EVIDENCE_EXTRA（逗号分隔）注入，不修改冻结 PARAMETERS。
-
+from belief_similarity import _belief_terms, _belief_similarity, _BELIEF_ALERT_THRESHOLD  # noqa: E402
+import belief_updates  # noqa: E402
 import cognition_writer as cw  # noqa: E402
+import claim_provenance  # noqa: E402
 import emotion_dynamics as ed  # noqa: E402
 import emotion_replay_matrix as s06  # noqa: E402
 import expression_plan as xp  # noqa: E402
@@ -44,190 +40,58 @@ import invalidation_dag as dag  # noqa: E402
 import memory_runtime as mr  # noqa: E402
 import self_model as sm  # noqa: E402
 import text_tokens as tt  # noqa: E402
-
-_TZ_CN = timezone(timedelta(hours=8))
-
-# 剥离 DSH / QQ 桥贴在真人原话外层的机器壳，防止干扰检索与情绪评估
-_SHELL_PATTERNS = (
-    re.compile(r"<tail-note>[\s\S]*?</tail-note>", re.IGNORECASE),
-    re.compile(r"<心智>[\s\S]*?</心智>"),
-    re.compile(r"【\s*/?QQ[^】]*】"),
-    re.compile(r"（\s*这台机器[^）]*）?"),
-    re.compile(r"\(\s*这台机器[^)]*\)?"),
-    re.compile(r"（\s*原文里的【】已换成[^）]*）?"),
-    re.compile(r"</?QQ>", re.IGNORECASE),
-    re.compile(r"\[/?QQ\]", re.IGNORECASE),
+from clue_text import excerpt, truncate_clue  # noqa: E402
+from context_recall import ContextRecallMixin  # noqa: E402
+from daily_context import (  # noqa: E402
+    _SLEEP_REPORT,
+    _WEATHER_CACHE,
+    _env_flag,
+    _weather_report,
+    detect_today_weather_report,
+)
+from service_helpers import (  # noqa: E402
+    HANDOFF_MAX_CHARS,
+    HANDOFF_MAX_TURNS,
+    SESSION_COOLDOWN_TURNS,
+    SESSION_MAX_INJECT_COUNT,
+    SESSION_STATE_MAX_ITEMS,
+    SESSION_STATE_MAX_SESSIONS,
+    _BELIEF_SCOPE,
+    _COMMIT_SCOPE,
+    _ClueFragment,
+    _EMOTION_SCHEMA,
+    _EMOTION_SCHEMA_READY,
+    _GATE_SILENCE_EPS,
+    _GOAL_SCOPE,
+    _INTERNAL_CLUE_ID_RE,
+    _INTERNAL_EN_STATUS_RE,
+    _LEADING_RECEIPT_RE,
+    _NOISE_CONTAINS_MARKERS,
+    _NOISE_RECEIPT_ONLY_RE,
+    _SHELL_PATTERNS,
+    _SYNTHETIC_USER_PREFIXES,
+    _TECHNICAL_BELIEF,
+    _TOOL_ERROR,
+    _TZ_CN,
+    _belief_boundary,
+    _clean_clue_text,
+    _db_file_sig,
+    _fmt_date,
+    _fmt_ts,
+    _handoff_gap,
+    _join_clue_fragments,
+    _stable_id,
+    _tool_query,
+    is_internal_assistant_noise,
+    is_synthetic_user_shell,
+    strip_machine_shell,
 )
 
-# 兼容引用：系统遥测/提醒/子代理回报噪音前缀统一由 text_tokens 维护单一事实源
-_SYNTHETIC_USER_PREFIXES = tt.SYNTHETIC_NOISE_PREFIXES
-_NOISE_RECEIPT_ONLY_RE = tt.NOISE_RECEIPT_ONLY_RE
-_NOISE_CONTAINS_MARKERS = tt.NOISE_CONTAINS_MARKERS
-_LEADING_RECEIPT_RE = re.compile(
-    r"^(?:[一二两三四五六七八九十\d]+条已发出（[^）]*）[。.\s]*)+"
-)
-
-# 同会话防刷屏冷却参数（灵枢式 Anti-Repeat）
-SESSION_MAX_INJECT_COUNT = 2     # 同一条老记忆在同一 session 内最多自动完整注入 2 次
-SESSION_COOLDOWN_TURNS = 2       # 刚注入后连续 2 轮进入短冷却，把坑位让给新线索
-SESSION_STATE_MAX_SESSIONS = 64
-SESSION_STATE_MAX_ITEMS = 256
-
-# 反重力桥内部英文状态/推理摘要关键词（仅在显式开启 QINGYI_FILTER_EN_BRIDGE_NOISE=1 时生效）
-_INTERNAL_EN_STATUS_RE = tt.INTERNAL_EN_STATUS_RE
-_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
-# 仅剥离给主模型看时属于噪音的记忆线索内部 ID（保留承诺 cmt_ 与目标 gol_/g_ ID 供销账）
-_INTERNAL_CLUE_ID_RE = re.compile(r"\[(?:event:)?(?:evt|bel)_[0-9A-Za-z_-]+\]\s*")
-_NATURAL_BREAK_CHARS = ("。", "！", "？", "；", "，", ".", "!", "?", ";")
+_VALID_COMMIT_SCOPE = f"{_COMMIT_SCOPE} AND {sm.VALID_COMMITMENT_SQL}"
+_VALID_GOAL_SCOPE = f"{_GOAL_SCOPE} AND {sm.VALID_GOAL_SQL}"
 
 
-def _clean_clue_text(text: str, max_len: int = 160) -> str:
-    """无 LLM 清洗单条记忆线索：去内部 ID 与残留机器壳噪音、规范空白、尽量在自然断句处截断。"""
-    s = re.sub(r"\s+", " ", str(text or "")).strip()
-    if not s:
-        return ""
-    s = _INTERNAL_CLUE_ID_RE.sub("", s).strip()
-    for pat in _SHELL_PATTERNS:
-        s = pat.sub(" ", s)
-    s = _LEADING_RECEIPT_RE.sub("", s)
-    s = re.sub(r"\s+", " ", s).strip()
-    if not s or len(s) <= max_len:
-        return s
-    half = max(1, max_len // 2)
-    window = s[:max_len]
-    cut = -1
-    for ch in _NATURAL_BREAK_CHARS:
-        pos = window.rfind(ch)
-        if pos >= half and pos > cut:
-            cut = pos
-    if cut >= half:
-        kept = window[: cut + 1].rstrip("，,；; ")
-        if kept:
-            return kept
-    return s[: max(1, max_len - 1)].rstrip() + "…"
-
-
-def _join_clue_fragments(fragments: list[str], max_len: int = 220) -> str:
-    """将同根源的多个线索片段自然合并为一行，避免重复标点与过长截断。"""
-    cleaned = [f.strip() for f in fragments if f and f.strip()]
-    if not cleaned:
-        return ""
-    if len(cleaned) == 1:
-        return _clean_clue_text(cleaned[0], max_len=max_len)
-    merged = cleaned[0]
-    for frag in cleaned[1:]:
-        if len(merged) >= max_len:
-            break
-        if merged.endswith(("！", "？", "!", "?")):
-            sep = " " if merged[-1] in ("!", "?") else ""
-            candidate = f"{merged}{sep}{frag}"
-        else:
-            base = merged.rstrip("。；，;,. ")
-            candidate = f"{base}；{frag}" if base else frag
-        if len(candidate) <= max_len:
-            merged = candidate
-        else:
-            rem = max_len - len(merged) - 1
-            if rem >= 16:
-                base = merged.rstrip("。；，;,. ")
-                merged = f"{base}；{_clean_clue_text(frag, max_len=rem)}" if base else _clean_clue_text(frag, max_len=max_len)
-            break
-    return _clean_clue_text(merged, max_len=max_len)
-
-_EMOTION_SCHEMA = """
-CREATE TABLE IF NOT EXISTS mind_emotion_state (
-    id             INTEGER PRIMARY KEY CHECK (id = 1),
-    version        TEXT NOT NULL,
-    param_hash     TEXT NOT NULL,
-    at             REAL NOT NULL,
-    valence        REAL NOT NULL,
-    arousal        REAL NOT NULL,
-    control        REAL NOT NULL,
-    attention      REAL NOT NULL,
-    processed      INTEGER NOT NULL DEFAULT 0,
-    updated_at     REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS mind_emotion_log (
-    event_id       TEXT PRIMARY KEY,
-    ts             REAL NOT NULL,
-    rule           TEXT NOT NULL,
-    confidence     REAL NOT NULL,
-    ignored        INTEGER NOT NULL DEFAULT 0,
-    delta_json     TEXT NOT NULL,
-    state_json     TEXT NOT NULL,
-    created_at     REAL NOT NULL
-);
-"""
-
-# 表达门克制阈值：仅在偏离基线足够明显时输出简短 tone 标签，平时保持静默
-_GATE_SILENCE_EPS = {
-    "valence": 0.03,
-    "arousal": 0.08,
-    "control": 0.04,
-}
-
-
-def strip_machine_shell(text: str) -> str:
-    s = str(text or "")
-    for pat in _SHELL_PATTERNS:
-        s = pat.sub(" ", s)
-    return re.sub(r"\s+", " ", s).strip()
-
-
-def is_synthetic_user_shell(text: str) -> bool:
-    """判断剥壳后的 user 文本是否为 DSH 注入的系统遥测/提醒/屏幕/闹钟壳。"""
-    return tt.is_synthetic_noise_text(text)
-
-
-def is_internal_assistant_noise(text: str) -> bool:
-    """判断剥壳后的 assistant 文本是否为明确内部壳（[agy]/静默收尾）；纯英文启发式过滤默认关闭。"""
-    s = str(text or "").lstrip()
-    if not s:
-        return True
-    if s.startswith("【事实表静默收尾】"):
-        return True
-    if re.match(r"^\[agy\]", s, re.IGNORECASE):
-        return True
-    if tt.is_en_bridge_noise_text(s):
-        return True
-    return False
-
-
-def _fmt_ts(ts: float | None) -> str:
-    if not ts:
-        return ""
-    try:
-        return datetime.fromtimestamp(float(ts), _TZ_CN).strftime("%m-%d %H:%M")
-    except Exception:
-        return ""
-
-
-def _fmt_date(ts: float | None) -> str:
-    if not ts:
-        return ""
-    try:
-        return datetime.fromtimestamp(float(ts), _TZ_CN).strftime("%Y-%m-%d")
-    except Exception:
-        return ""
-
-
-def _stable_id(prefix: str, *parts: Any) -> str:
-    raw = "|".join(str(p or "") for p in parts)
-    return f"{prefix}_{hashlib.sha1(raw.encode('utf-8', 'ignore')).hexdigest()[:14]}"
-
-
-_EMOTION_SCHEMA_READY: set[tuple[str, int, int]] = set()
-
-
-def _db_file_sig(path: str) -> tuple[str, int, int] | None:
-    try:
-        st = os.stat(path)
-        return (os.path.abspath(path), int(st.st_ino), int(st.st_ctime_ns))
-    except OSError:
-        return None
-
-
-class MindService:
+class MindService(ContextRecallMixin):
     """独立 SQLite 驱动的 Qingyi-Mind 引擎外观。"""
 
     def __init__(
@@ -237,15 +101,24 @@ class MindService:
         session_scope: str = "private:default",
         owner_id: str = "owner",
         self_id: str = "assistant",
+        assistant_name: str | None = None,
+        user_label: str | None = None,
+        enable_daily_status: bool | None = None,
+        enable_sleep_status: bool | None = None,
     ) -> None:
         self.db_path = str(Path(db_path).resolve())
         self.session_scope = session_scope
         self.owner_id = owner_id
         self.self_id = self_id
+        self.assistant_name = (assistant_name or os.environ.get("QINGYI_ASSISTANT_NAME", "助手")).strip() or "助手"
+        self.user_label = (user_label or os.environ.get("QINGYI_USER_LABEL", "用户")).strip() or "用户"
+        self.enable_daily_status = _env_flag("QINGYI_ENABLE_DAILY_STATUS", False) if enable_daily_status is None else bool(enable_daily_status)
+        self.enable_sleep_status = _env_flag("QINGYI_ENABLE_SLEEP_STATUS", False) if enable_sleep_status is None else bool(enable_sleep_status)
         self._continuity_report: dict[str, Any] | None = None
         self._continuity_ok: bool = False
         # 同会话防刷屏冷却状态（仅 worker 内存态，绝不写库）
         self._session_inject_state: dict[str, dict[str, Any]] = {}
+        self._handoff_injected_sessions: set[str] = set()
         self._bind_env()
         self.init_db()
         self._verify_continuity()
@@ -266,16 +139,38 @@ class MindService:
         except Exception:
             pass
 
-    def _vector_upsert_belief(self, belief_id: str) -> None:
+    def _vector_upsert_belief(self, belief_id: str) -> bool:
         if not belief_id:
-            return
+            return False
         try:
             import vector_index
 
             if vector_index.is_enabled():
-                vector_index.get_index(self.db_path).on_belief_upserted(belief_id)
+                return vector_index.get_index(self.db_path).on_belief_upserted(belief_id)
         except Exception:
             pass
+        return False
+
+    def _similar_active_beliefs(self, bid: str, scope: str, indexed: bool) -> list[dict[str, Any]]:
+        beliefs = sm.active_belief_texts(scope)
+        prop = beliefs.pop(bid, None)
+        if not prop or not beliefs:
+            return []
+        cosines = {}
+        if indexed:
+            try:
+                import vector_index
+
+                cosines = vector_index.get_index(self.db_path).belief_cosines(bid, list(beliefs))
+            except Exception:
+                pass  # The optional side index must never disable lexical alerts.
+        query = _belief_terms(prop)
+        hits = []
+        for old_id, text in beliefs.items():
+            score = _belief_similarity(query, _belief_terms(text), cosines.get(old_id, 0.0))
+            if score >= _BELIEF_ALERT_THRESHOLD:
+                hits.append({"id": old_id, "proposition": text, "score": round(score, 4)})
+        return sorted(hits, key=lambda hit: (-hit["score"], hit["id"]))[:2]
 
     def _vector_upsert_events(self, event_ids: list[str]) -> None:
         clean = [e for e in event_ids if e]
@@ -516,7 +411,6 @@ class MindService:
             or abs(da) >= _GATE_SILENCE_EPS["arousal"]
             or abs(dc) >= _GATE_SILENCE_EPS["control"]
         )
-        desc = tone["descriptors"]
         if not significant:
             return {"active": False, "reason": "near_baseline", "line": ""}
 
@@ -535,11 +429,7 @@ class MindService:
             else "紧" if dc <= -_GATE_SILENCE_EPS["control"]
             else "平"
         )
-        line = (
-            f"语气底色: valence={desc['valence']}({v_hint}, {state['valence']:+.2f}) "
-            f"arousal={desc['arousal']}({a_hint}, {state['arousal']:.2f}) "
-            f"control={desc['control']}({c_hint}, {state['control']:.2f})"
-        )
+        line = f"语气: {v_hint}/{a_hint}/{c_hint}"
         return {"active": True, "reason": "ok", "line": line}
 
     def _apply_emotion_event(
@@ -627,13 +517,13 @@ class MindService:
             commitments = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT * FROM commitment WHERE status='open' ORDER BY created DESC LIMIT 64"
+                    f"SELECT * FROM commitment WHERE status='open' AND {_VALID_COMMIT_SCOPE} ORDER BY created DESC LIMIT 64", (sc,)
                 ).fetchall()
             ]
             goals = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT * FROM goal WHERE status='active' ORDER BY created DESC LIMIT 64"
+                    f"SELECT * FROM goal WHERE status='active' AND {_VALID_GOAL_SCOPE} ORDER BY created DESC LIMIT 64", (sc,)
                 ).fetchall()
             ]
         finally:
@@ -665,8 +555,12 @@ class MindService:
                 c_rows = [dict(r) for r in conn.execute("SELECT * FROM commitment ORDER BY created DESC LIMIT 100").fetchall()]
                 g_rows = [dict(r) for r in conn.execute("SELECT * FROM goal ORDER BY created DESC LIMIT 100").fetchall()]
             else:
-                c_rows = [dict(r) for r in conn.execute("SELECT * FROM commitment WHERE status='open' ORDER BY created DESC LIMIT 100").fetchall()]
-                g_rows = [dict(r) for r in conn.execute("SELECT * FROM goal WHERE status='active' ORDER BY created DESC LIMIT 100").fetchall()]
+                c_rows = [dict(r) for r in conn.execute(
+                    f"SELECT * FROM commitment WHERE status='open' AND {_VALID_COMMIT_SCOPE} "
+                    "ORDER BY created DESC LIMIT 100", (self.session_scope,))]
+                g_rows = [dict(r) for r in conn.execute(
+                    f"SELECT * FROM goal WHERE status='active' AND {_VALID_GOAL_SCOPE} "
+                    "ORDER BY created DESC LIMIT 100", (self.session_scope,))]
         finally:
             conn.close()
         attn = self.list_attention(now=at)
@@ -687,6 +581,8 @@ class MindService:
         session_scope: str | None = None,
         session_id: str | None = None,
         turn_id: str | None = None,
+        prewrite_only: bool = False,
+        user_received_at: float | None = None,
         now: float | None = None,
         source: str = "dsh_chat",
     ) -> dict[str, Any]:
@@ -695,8 +591,10 @@ class MindService:
         at = time.time() if now is None else float(now)
         sc = session_scope or self.session_scope
         sid = str(session_id or "").strip()
+        if sid and not prewrite_only:
+            self._handoff_injected_sessions.add(sid)
         clean_user = strip_machine_shell(user_text)
-        clean_asst = strip_machine_shell(assistant_text)
+        clean_asst = "" if prewrite_only else strip_machine_shell(assistant_text)
 
         if clean_user and is_synthetic_user_shell(clean_user):
             clean_user = ""
@@ -717,7 +615,7 @@ class MindService:
                 user_payload["session_id"] = sid
             user_eid = sm.record_event(
                 "private_message",
-                ts=at,
+                ts=min(at, user_received_at) if user_received_at else at,
                 session=sc,
                 actor_qq=self.owner_id,
                 topic_qq=self.self_id,
@@ -726,6 +624,11 @@ class MindService:
                 payload=user_payload,
                 dedupe=f"turn:{tid}:user",
             )
+            if not user_eid:
+                return {"ok": False, "error": "event_write_failed", "turn_id": tid}
+            if prewrite_only:
+                # 仅固化用户证据，情绪与窗口向量统一由轮末处理。
+                return {"ok": True, "user_event_id": user_eid, "turn_id": tid}
             conn = self._conn()
             try:
                 emo_res = self._apply_emotion_event(
@@ -756,6 +659,9 @@ class MindService:
                 payload=asst_payload,
                 dedupe=f"turn:{tid}:assistant",
             )
+            if not asst_eid:
+                return {"ok": False, "error": "event_write_failed", "turn_id": tid,
+                        "user_event_id": user_eid}
 
         if user_eid or asst_eid:
             self._vector_upsert_events([user_eid, asst_eid])
@@ -768,17 +674,66 @@ class MindService:
             "emotion": emo_res,
         }
 
+    def _belief_source(self, *, scope, event_id, quote, source_text, content,
+                       occurred_at, now, note_key, subject_ref="", origin="belief_revision"):
+        """Resolve provenance from stored events, never from a caller's source label."""
+        eid = str(event_id or "").strip()
+        quote = str(quote or "").strip()
+        if not eid and quote:
+            eid = sm.recent_user_event(scope, self.owner_id, quote, now)
+        if not eid:
+            # A note preserves the assistant's reasoning and offsets for later editing.
+            # It is not a dialogue event and can only replace another unverified note.
+            note = str(source_text or "").strip() or quote or content
+            eid = sm.record_event(
+                "assistant_note", ts=occurred_at, session=scope,
+                actor_qq=self.self_id, topic_qq=subject_ref or self.owner_id,
+                source=sm.ASSISTANT_INFERENCE, visibility="private",
+                payload={"text": note, "speaker": self.self_id, "unverified": True, "origin": origin},
+                dedupe=_stable_id("assistant_note", scope, note_key, note),
+            )
+        if not eid:
+            raise sm.BeliefUpdateError("event_write_failed")
+        window = sm.source_window([eid], now=now)
+        if not window or window[0]["session"] != scope:
+            raise sm.BeliefUpdateError("invalid_belief_source")
+        row = window[0]
+        if claim_provenance.source_reasons(row, now):
+            raise sm.BeliefUpdateError("invalid_belief_source")
+        if row["kind"] == "assistant_note":
+            provenance = sm.ASSISTANT_INFERENCE
+        elif row["user_message"] and row["speaker"] == self.owner_id:
+            provenance = "user_quote"
+        elif row["live_tool"]:
+            provenance = "tool_verified"
+        else:
+            raise sm.BeliefUpdateError("invalid_belief_source")
+        original = row["text"]
+        evidence = {"event_id": eid, "quote": quote or (content if content in original else original)}
+        # A value-only quote must not hide a conflicting assignment in the full event.
+        slot = belief_updates.state_slot(content)
+        source_slot = belief_updates.state_slot(original)
+        if slot and source_slot and slot[:3] != source_slot[:3]:
+            raise sm.BeliefUpdateError("unsupported_state_value")
+        if not belief_updates.supports_value(
+            content, evidence["quote"], partial=evidence["quote"] != original,
+            require_value=provenance != sm.ASSISTANT_INFERENCE,
+        ):
+            raise sm.BeliefUpdateError("unsupported_state_value")
+        return window, evidence, provenance
+
     def commit_belief(
         self,
         proposition: str,
         *,
         quote: str = "",
+        supersedes_id: str = "",
         source_event_id: str = "",
         source_text: str = "",
         subject_ref: str = "",
         epistemic_type: str = "reported",
         session_scope: str | None = None,
-        source: str = "agent_mind",
+        source: str = "ali_mind",
         object_id: str = "",
         occurred_at: float | None = None,
         now: float | None = None,
@@ -791,31 +746,23 @@ class MindService:
         sc = session_scope or self.session_scope
         prop = str(proposition or "").strip()
         if not prop:
-            return {"ok": False, "error": "empty_proposition"}
+            return {"ok": False, "error": "empty_proposition", "superseded_ids": []}
+        target = str(supersedes_id or "").strip()
+        if target and not sm.active_belief_in_scope(target, sc):
+            return {"ok": False, "error": "invalid_supersedes_id", "superseded_ids": []}
 
-        eid = str(source_event_id or "").strip()
-        src_text = str(source_text or prop).strip()
-        if not eid:
-            dedupe = dedupe_key or _stable_id("ev_belief", sc, src_text)
-            eid = sm.record_event(
-                "private_message",
-                ts=occ,
-                session=sc,
-                actor_qq=self.owner_id if subject_ref == self.owner_id else self.self_id,
-                topic_qq=subject_ref or self.owner_id,
-                source=source,
-                visibility="private",
-                payload={"text": src_text, "speaker": self.self_id},
-                dedupe=dedupe,
+        try:
+            window, evidence, provenance = self._belief_source(
+                scope=sc, event_id=source_event_id, quote=quote, source_text=source_text,
+                content=prop, occurred_at=occ, now=at, note_key=dedupe_key or subject_ref,
+                subject_ref=subject_ref, origin=source,
             )
+        except sm.BeliefUpdateError as exc:
+            return {"ok": False, "error": str(exc), "superseded_ids": []}
+        eid = evidence["event_id"]
 
-        window = sm.source_window([eid], now=at)
-        real_quote = str(quote or "").strip()
-        if not real_quote:
-            ev_text = window[0]["text"] if window else src_text
-            real_quote = prop if prop in ev_text else ev_text
-
-        oid = object_id or _stable_id("belief", sc, prop)
+        oid = object_id or (_stable_id("belief", sc, subject_ref, prop) if subject_ref
+                            else _stable_id("belief", sc, prop))
         cand = {
             "object_kind": "belief",
             "object_id": oid,
@@ -826,17 +773,45 @@ class MindService:
             "visibility": "private",
             "source_session": sc,
             "source_event_ids": [eid],
-            "evidence": [{"event_id": eid, "quote": real_quote}],
+            "evidence": [evidence],
             "subject_ref": subject_ref,
-            "source": source,
+            "source": provenance,
         }
-        proj = cw.commit(cand, window, now=at)
+        source_ts = window[0]["occurred_at"]
+        update = {"scope": sc, "supersedes_id": target, "occurred_at": min(occ, source_ts)}
+        slot = belief_updates.state_slot(prop)
+        update["source_slot"] = belief_updates.state_slot(window[0]["text"])
+        if slot and isinstance(slot.value, str):
+            # Inspect the whole message, so a short literal quote cannot erase a condition.
+            update["confirmed"] = (provenance == "user_quote" and
+                                   (not subject_ref or subject_ref.isdigit() or subject_ref.startswith("per_")) and
+                                   update["source_slot"] == slot)
+        elif not slot and not target and belief_updates.mentions_attribute(prop):
+            update["needs_review"] = True
+        try:
+            proj = cw.commit(cand, window, now=at, belief_update=update)
+        except sm.BeliefUpdateError as exc:
+            return {"ok": False, "error": str(exc), "superseded_ids": []}
         accepted = proj["decision"] == "accept"
+        superseded = proj.get("superseded_ids", [])
+        similar = []
         if accepted:
             bid = str((proj.get("object_ids") or {}).get("belief") or "")
-            if bid:
-                self._vector_upsert_belief(bid)
-        return {"ok": accepted, "event_id": eid, "projection": proj}
+            if not bid:
+                return {"ok": False, "error": "belief_write_failed", "superseded_ids": []}
+            try:
+                sm.dismiss_matching_claim_candidates(prop, source_session=sc, now=at)
+            except sqlite3.Error:
+                pass  # The belief write has already committed.
+            indexed = self._vector_upsert_belief(bid)
+            if proj.get("belief_inserted") and not target and not superseded:
+                try:
+                    similar = self._similar_active_beliefs(bid, sc, indexed)
+                except sqlite3.Error:
+                    pass  # The write has already committed.
+        return {"ok": accepted, "event_id": eid, "provenance_kind": provenance, "projection": proj,
+                "superseded_ids": superseded, "similar_active_beliefs": similar,
+                "needs_review": bool(update.get("needs_review")) and not superseded}
 
     def add_commitment(
         self,
@@ -847,7 +822,7 @@ class MindService:
         source_event_id: str = "",
         source_text: str = "",
         session_scope: str | None = None,
-        source: str = "agent_commitment",
+        source: str = "ali_commitment",
         object_id: str = "",
         occurred_at: float | None = None,
         now: float | None = None,
@@ -863,6 +838,8 @@ class MindService:
             return {"ok": False, "error": "empty_commitment"}
 
         eid = str(source_event_id or "").strip()
+        if eid and (sm.get_event(eid) or {}).get("session") != sc:
+            return {"ok": False, "error": "invalid_source_event"}
         if not eid:
             src_txt = str(source_text or content).strip()
             dedupe = dedupe_key or _stable_id("ev_commit", sc, src_txt)
@@ -878,6 +855,8 @@ class MindService:
                 dedupe=dedupe,
             )
 
+        if not eid:
+            return {"ok": False, "error": "event_write_failed"}
         window = sm.source_window([eid], now=at)
         oid = object_id or _stable_id("commit", sc, content)
         cand = {
@@ -897,6 +876,8 @@ class MindService:
             "source": source,
         }
         proj = cw.commit(cand, window, now=at)
+        if proj["decision"] == "accept" and not (proj.get("object_ids") or {}).get("commitment"):
+            return {"ok": False, "error": "commitment_write_failed"}
         return {"ok": proj["decision"] == "accept", "event_id": eid, "projection": proj}
 
     def add_goal(
@@ -918,6 +899,8 @@ class MindService:
         if not content:
             return {"ok": False, "error": "empty_goal"}
         eid = str(source_event_id or "").strip()
+        if eid and (sm.get_event(eid) or {}).get("session") != sc:
+            return {"ok": False, "error": "invalid_source_event"}
         if not eid:
             src_txt = str(source_text or content).strip()
             eid = sm.record_event(
@@ -926,11 +909,13 @@ class MindService:
                 session=sc,
                 actor_qq=self.self_id,
                 topic_qq=self.owner_id,
-                source="agent_goal",
+                source="ali_goal",
                 visibility="private",
                 payload={"text": src_txt, "speaker": self.self_id},
                 dedupe=_stable_id("ev_goal", sc, src_txt),
             )
+        if not eid:
+            return {"ok": False, "error": "event_write_failed"}
         gid = sm.add_goal(
             content,
             owner_qq=self.owner_id,
@@ -940,6 +925,8 @@ class MindService:
             parent_event=eid,
             ts=at,
         )
+        if not gid:
+            return {"ok": False, "error": "goal_write_failed", "event_id": eid}
         return {"ok": True, "goal_id": gid, "event_id": eid}
 
     def complete_commitment(
@@ -959,6 +946,17 @@ class MindService:
             return {"ok": False, "error": "missing_id"}
 
         sc = session_scope or self.session_scope
+        conn = self._conn()
+        try:
+            c_row = conn.execute(f"SELECT id,text,status FROM commitment WHERE id=? AND {_VALID_COMMIT_SCOPE}",
+                                 (tid, sc)).fetchone()
+            g_row = conn.execute(f"SELECT id,text,status FROM goal WHERE id=? AND {_VALID_GOAL_SCOPE}",
+                                 (tid, sc)).fetchone()
+        finally:
+            conn.close()
+        if c_row is None and g_row is None:
+            return {"ok": False, "error": "not_found", "id": tid}
+
         ev_ids: list[str] = []
         if note:
             eid = sm.record_event(
@@ -972,14 +970,9 @@ class MindService:
                 payload={"text": f"[{status}] {tid}: {note}", "speaker": self.self_id},
                 dedupe=_stable_id("ev_close", tid, status, note),
             )
+            if not eid:
+                return {"ok": False, "error": "event_write_failed"}
             ev_ids.append(eid)
-
-        conn = self._conn()
-        try:
-            c_row = conn.execute("SELECT id, text, status FROM commitment WHERE id=?", (tid,)).fetchone()
-            g_row = conn.execute("SELECT id, text, status FROM goal WHERE id=?", (tid,)).fetchone()
-        finally:
-            conn.close()
 
         status_map = {
             "kept": "done",
@@ -1011,6 +1004,7 @@ class MindService:
         new_text: str,
         reason: str,
         *,
+        quote: str = "",
         source_event_id: str = "",
         source_text: str = "",
         session_scope: str | None = None,
@@ -1020,31 +1014,44 @@ class MindService:
         self._bind_env()
         at = time.time() if now is None else float(now)
         sc = session_scope or self.session_scope
-        eid = str(source_event_id or "").strip()
-        if not eid and source_text:
-            eid = sm.record_event(
-                "private_message",
-                ts=at,
-                session=sc,
-                actor_qq=self.owner_id,
-                topic_qq=self.self_id,
-                source="belief_revision",
-                visibility="private",
-                payload={"text": source_text, "speaker": self.owner_id},
-                dedupe=_stable_id("ev_rev", belief_id, source_text),
+        belief_id = str(belief_id or "").strip()
+        new_text = str(new_text or "").strip()
+        reason = str(reason or "").strip()
+        if not belief_id or not new_text or not reason:
+            return {"ok": False, "error": "missing_revision_fields"}
+        if not sm.active_belief_in_scope(belief_id, sc):
+            return {"ok": False, "error": "invalid_belief_id"}
+        try:
+            window, evidence, provenance = self._belief_source(
+                scope=sc, event_id=source_event_id, quote=quote, source_text=source_text,
+                content=new_text, occurred_at=at, now=at, note_key=belief_id,
             )
-        ok = sm.revise_belief(
-            belief_id,
-            new_text,
-            reason=reason,
-            evidence=[eid] if eid else None,
-            ts=at,
+        except sm.BeliefUpdateError as exc:
+            if str(exc) == "event_write_failed":
+                return {"ok": False, "error": str(exc)}
+            code = "unsupported_state_value" if str(exc) == "unsupported_state_value" else "invalid_belief_source"
+            return {"ok": False, "error": "invalid_revision_source", "reasons": [code]}
+        eid = evidence["event_id"]
+        bound = claim_provenance.bind_claim(
+            {"content": new_text, "evidence": [evidence]}, window, now=at,
         )
-        if ok:
-            self._vector_upsert_belief(belief_id)
-        return {"ok": bool(ok), "belief_id": belief_id, "event_id": eid}
+        if bound["decision"] != "accepted":
+            return {"ok": False, "error": "invalid_revision_source", "reasons": bound["reasons"],
+                    "decision": bound["decision"], "missing_modifiers": bound["missing_modifiers"]}
+        try:
+            rid = sm.revise_belief(
+                belief_id, new_text, reason=reason, evidence=[eid], spans=bound["spans"],
+                scope=sc, ts=at, source=provenance,
+            )
+        except sm.BeliefUpdateError as exc:
+            return {"ok": False, "error": str(exc)}
+        if not rid:
+            return {"ok": False, "error": "revision_write_failed"}
+        self._vector_upsert_belief(belief_id)
+        return {"ok": True, "belief_id": belief_id, "revision_id": rid, "event_id": eid,
+                "provenance_kind": provenance}
 
-    def explain_belief(self, belief_id_or_query: str, *, limit: int = 5) -> dict[str, Any]:
+    def explain_belief(self, belief_id_or_query: str, *, limit: int = 5, session_scope: str | None = None) -> dict[str, Any]:
         """查询某信念的完整因果证据链（修订历史 + 逐字原句 span + 原始事件）。"""
         self._bind_env()
         q = str(belief_id_or_query or "").strip()
@@ -1053,16 +1060,19 @@ class MindService:
 
         conn = self._conn()
         try:
-            row = conn.execute("SELECT id FROM belief WHERE id=?", (q,)).fetchone()
+            sc = session_scope or self.session_scope
+            row = conn.execute(f"SELECT id FROM belief b WHERE id=:bid AND {_BELIEF_SCOPE}",
+                               {"bid": q, "sc": sc}).fetchone()
             ids: list[str] = [row["id"]] if row else []
-            if not ids:
+            if not ids and not q.startswith("bel_"):
                 # 按分词匹配信念
                 terms = sorted(
                     (x for x in tt.tokens(q) if len(x) >= 2),
                     key=lambda x: (-len(x), x),
                 )[:16]
                 all_rows = conn.execute(
-                    "SELECT id, proposition, last_ts FROM belief ORDER BY last_ts DESC LIMIT 300"
+                    f"SELECT id, proposition, last_ts FROM belief b WHERE {_BELIEF_SCOPE} ORDER BY last_ts DESC LIMIT 300",
+                    {"sc": sc}
                 ).fetchall()
                 scored = []
                 for r in all_rows:
@@ -1090,7 +1100,7 @@ class MindService:
                 if not eid_val:
                     continue
                 raw = sm.get_event(eid_val)
-                if raw:
+                if raw and raw.get("session") == sc:
                     pl = raw.get("payload")
                     if isinstance(pl, str):
                         try:
@@ -1106,7 +1116,8 @@ class MindService:
                             "date": _fmt_ts(raw["ts"]),
                             "source": raw["source"],
                             "session": raw["session"],
-                            "text": str(pl.get("text") or ""),
+                            "text": str(pl.get("text") or pl.get("ref") or ""),
+                            "speaker": pl.get("speaker"),
                             "relation": ev.get("relation", "support"),
                         }
                     )
@@ -1122,6 +1133,7 @@ class MindService:
                         {
                             "event_id": s["event_id"],
                             "quote": s["quote"],
+                            "match_kind": s["match_kind"],
                             "span": [s["span_start"], s["span_end"]],
                         }
                         for s in spans
@@ -1169,6 +1181,8 @@ class MindService:
         def _is_blocked_rec(rec: dict[str, Any]) -> bool:
             cnt = int(rec.get("count") or 0)
             last_t = int(rec.get("last_turn") or 0)
+            if last_t == current_turn:
+                return False  # Same-turn prefetch was refreshed before delivery.
             if cnt >= SESSION_MAX_INJECT_COUNT:
                 return True
             if cnt > 0 and (current_turn - last_t) <= SESSION_COOLDOWN_TURNS:
@@ -1190,8 +1204,12 @@ class MindService:
                 cand_keys.add(ckey)
             if oid:
                 cand_keys.add(oid)
-            for r in roots:
-                cand_keys.update(root_to_keys.get(r) or ())
+            # 同根事实各自计数。窗口之间按重叠来源防刷屏，单条原始事件
+            # 仍跟随已展示的事实冷却，避免下一轮又逐字复述。
+            if not oid.startswith("bel_"):
+                for r in roots:
+                    cand_keys.update(k for k in root_to_keys.get(r, ())
+                                     if not (oid.startswith("vwin:") and k.startswith("bel_")))
             for k in cand_keys:
                 rec = records.get(k)
                 if rec and _is_blocked_rec(rec):
@@ -1204,29 +1222,27 @@ class MindService:
         self,
         session_id: str,
         current_turn: int,
-        clue_groups: list[dict[str, Any]],
+        fragments: list[_ClueFragment],
     ) -> None:
         sid = str(session_id or "").strip()
-        if not sid or not clue_groups:
+        if not sid or not fragments:
             return
         st = self._get_session_state(sid)
         records: dict[str, dict[str, Any]] = st["records"]
         root_to_keys: dict[str, set[str]] = st["root_to_keys"]
-        for grp in clue_groups:
-            oids = [str(x).strip() for x in (grp.get("oids") or ()) if str(x).strip()]
-            roots = {str(r).strip() for r in (grp.get("roots") or ()) if str(r).strip()}
-            primary_oid = oids[0] if oids else ""
-            ckey = self._canonical_memory_key(primary_oid, roots)
+        for frag in fragments:
+            roots = set(frag.roots)
+            ckey = self._canonical_memory_key(frag.oid, roots)
             if not ckey:
                 continue
             # 若通过 roots 匹配到了同源旧键，复用该键避免滑窗边界微移绕过计数上限
             existing_key = None
             if ckey in records:
                 existing_key = ckey
-            else:
+            elif not frag.oid.startswith("bel_"):
                 for r in roots:
                     for old_k in root_to_keys.get(r) or ():
-                        if old_k in records:
+                        if old_k in records and not old_k.startswith("bel_"):
                             existing_key = old_k
                             break
                     if existing_key:
@@ -1246,7 +1262,8 @@ class MindService:
                                     root_to_keys.pop(old_r, None)
                 rec = {"count": 0, "last_turn": 0, "roots": set()}
                 records[target_key] = rec
-            rec["count"] = int(rec.get("count") or 0) + 1
+            if rec["last_turn"] != current_turn:
+                rec["count"] = int(rec.get("count") or 0) + 1
             rec["last_turn"] = current_turn
             rec["roots"].update(roots)
             for r in roots:
@@ -1254,345 +1271,31 @@ class MindService:
 
     # ── Ripple 涟漪检索 + 每轮 <心智> 上下文拼装 ────────────────────────
 
-    def search_memory(
-        self,
-        query: str,
-        *,
-        session_scope: str | None = None,
-        exclude_session_id: str | None = None,
-        budget: int = 5,
-        max_chars: int = 1600,
-        max_expanded: int = 2,
-        now: float | None = None,
-        skip_predicate: Any = None,
-        allow_abstain: bool = False,
-    ) -> dict[str, Any]:
-        """运行 QingyiPersonal 完整 R01→R03(+旁路向量 RRF)→R02→R04/R05→R06 涟漪检索管道。
-        显式调用 search_memory 默认不传 skip_predicate、allow_abstain=False，不受同会话冷却与自动拒答门限制。
-        """
-        t0 = time.perf_counter()
+    def recall_for_tool(self, body: str, *, session_scope=None, exclude_ids=()) -> dict[str, Any]:
+        query = _tool_query(body)
+        result = {"ok": True, "context_text": "", "recall_ids": []}
+        if not query:
+            return result
         self._bind_env()
-        at = time.time() if now is None else float(now)
-        sc = session_scope or self.session_scope
-        clean_q = strip_machine_shell(query)
-        if not clean_q:
-            return {"ok": True, "status": "empty", "selected": [], "scenes": [], "text": "", "elapsed_ms": 0.0}
-
-        ctx = mr.context_for(sc, clean_q, speaker_id=self.owner_id, now=at, budget=budget)
-        result = mr.recall(
-            ctx,
-            candidate_budget=80,
-            max_expanded=max_expanded,
-            max_chars=max_chars,
-            exclude_session_id=exclude_session_id,
-            skip_predicate=skip_predicate,
-            allow_abstain=allow_abstain,
-        )
-        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        return {
-            "ok": True,
-            "status": result.get("status", "ok"),
-            "selected": result.get("selected") or [],
-            "seeds": result.get("items") or [],
-            "scenes": result.get("scenes") or [],
-            "conflicts": result.get("conflicts") or [],
-            "paths": result.get("paths") or [],
-            "text": result.get("text") or "",
-            "provenance": result.get("provenance") or {},
-            "elapsed_ms": elapsed_ms,
-        }
-
-    def prepare_context(
-        self,
-        user_text: str,
-        *,
-        session_scope: str | None = None,
-        session_id: str | None = None,
-        now: float | None = None,
-        recall_budget: int = 4,
-        attention_budget: int = 4,
-        max_chars: int = 1500,
-        include_emotion: bool = True,
-        apply_session_cooldown: bool = True,
-        allow_abstain: bool | None = None,
-    ) -> dict[str, Any]:
-        """每轮收到用户消息前：涟漪检索 + 承诺注意力 + 情绪表达门 → 紧凑 <心智> 块。
-
-        - 当传入 session_id 且 apply_session_cooldown=True 时，启用灵枢式同会话防刷屏冷却：
-          同一条老记忆在同一会话内最多自动完整注入 2 次，且刚注入后连续 2 轮进入短冷却让出坑位；
-        - 当 allow_abstain 为 None 时，自动跟随 apply_session_cooldown：自动每轮注入启用 CRAG 保守低置信拒答门，
-          显式调用 mind_recall（apply_session_cooldown=False）或 search_memory 不受此冷却与拒答门限制；
-        - 【记着的事】（承诺/目标）与语气底色始终完整可靠注入，不受冷却与拒答影响。
-        """
-        t0 = time.perf_counter()
-        self._bind_env()
-        at = time.time() if now is None else float(now)
-        sc = session_scope or self.session_scope
-        sid = str(session_id or "").strip()
-        clean_q = strip_machine_shell(user_text)
-
-        use_cooldown = bool(apply_session_cooldown and sid and recall_budget > 0)
-        use_abstain = bool(apply_session_cooldown) if allow_abstain is None else bool(allow_abstain)
-        current_turn = 0
-        skip_pred = None
-        if use_cooldown:
-            st = self._get_session_state(sid)
-            st["turn_seq"] = int(st.get("turn_seq") or 0) + 1
-            current_turn = st["turn_seq"]
-            skip_pred = self._build_session_cooldown_predicate(sid, current_turn)
-
-        # 1. Ripple 涟漪检索（拉 2 倍上限 8 条以对齐 R06 MAX_SCENES=8，防止高分种子被场景上限按字母序截断）
-        fetch_budget = min(max(recall_budget * 2, 6), 8) if recall_budget > 0 else 0
-        recall_res = (
-            self.search_memory(
-                clean_q,
-                session_scope=sc,
-                exclude_session_id=sid or None,
-                budget=fetch_budget,
-                max_chars=2400,
-                max_expanded=0,
-                now=at,
-                skip_predicate=skip_pred,
-                allow_abstain=use_abstain,
-            )
-            if fetch_budget > 0
-            else {"selected": []}
-        )
-
-        # 2. 承诺与目标注意力（goal_attention）
-        attn_res = self.list_attention(now=at, scope=sc, max_entries=attention_budget)
-
-        # 3. 情绪动力学衰减 + 表达门
-        emo_res = self.emotion_status(now=at) if include_emotion else None
-
-        sections: list[str] = []
-
-        # 3a. 情绪表达门（极简一行，基线附近静默）
-        if emo_res and (emo_res.get("gate") or {}).get("active"):
-            sections.append(emo_res["gate"]["line"])
-
-        # 3b. 承诺/目标注意力（主动浮出欠着的事）
-        attn_entries = attn_res.get("entries") or []
-        if attn_entries:
-            urgency_zh = {
-                "overdue": "已超期",
-                "due_soon": "快到期",
-                "open": "记着",
-                "active": "想做",
-                "goal": "想做",
-            }
-            a_lines = ["【记着的事】"]
-            for e in attn_entries[:attention_budget]:
-                tag = urgency_zh.get(e.get("urgency") or "open", "记着")
-                due = f" (截止 {_fmt_ts(e['deadline'])})" if e.get("deadline") else ""
-                text_body = str(e.get("text") or "")[:120]
-                oid = str(e.get("object_id") or "")
-                a_lines.append(f"- [{tag}][{oid}] {text_body}{due}")
-            sections.append("\n".join(a_lines))
-
-        # 3c. Ripple 检索证据片段（按 belief_evidence + 同场次 + 文本指纹严格去重，优先保留 belief 再补独立 event）
-        raw_selected = recall_res.get("selected") or []
-        shown_recall = 0
-        clue_groups: list[dict[str, Any]] = []
-        if raw_selected and recall_budget > 0:
-            kind_zh = {
-                "experienced": "亲历",
-                "reported": "记过",
-                "looked_up": "查过",
-                "inferred": "旧记录",
-            }
-            # 预先查出命中 belief 对应的支撑 event_id，避免同一条记忆以 belief + event 重复占坑
-            bel_ids = [
-                str(it.get("id") or "")
-                for it in raw_selected
-                if str(it.get("id") or "").startswith("bel_")
-            ]
-            bel_to_evs: dict[str, set[str]] = {}
-            if bel_ids:
-                conn = self._conn()
-                try:
-                    placeholders = ",".join("?" for _ in bel_ids)
-                    for r in conn.execute(
-                        f"SELECT belief_id, event_id FROM belief_evidence WHERE belief_id IN ({placeholders})",
-                        bel_ids,
-                    ).fetchall():
-                        bel_to_evs.setdefault(str(r["belief_id"]), set()).add(str(r["event_id"]))
-                finally:
-                    conn.close()
-
-            # 按 R03 种子相关度排序（render_evidence 按场景归组可能打乱分值序），
-            # 同级或相近分值时 belief 优先于底层 event，确保最高相关度的记忆线索永远进前 N
-            seed_rank: dict[str, int] = {}
-            for s_idx, s_item in enumerate(recall_res.get("seeds") or []):
-                soid = str(s_item.get("object_id") or "")
-                if soid and soid not in seed_rank:
-                    seed_rank[soid] = s_idx
-
-            def _item_sort_key(pair: tuple[int, dict[str, Any]]) -> tuple[float, int, int]:
-                orig_idx, it = pair
-                oid = str(it.get("id") or "")
-                is_bel = 0 if oid.startswith("bel_") else 1
-                rk = float(seed_rank.get(oid, 10_000 + orig_idx))
-                # belief 与其同分底层 event 紧邻时让 belief 先出，便于 covered_evs 干净去重
-                if is_bel == 0:
-                    rk -= 0.5
-                return (rk, is_bel, orig_idx)
-
-            ordered = sorted(enumerate(raw_selected), key=_item_sort_key)
-
-            def _dedup_core(s: str) -> str:
-                t = re.sub(r"^(?:\[[^\]]+\]\s*|【[^】]+】\s*|#+\s*)+", "", s)
-                return re.sub(r"\s+", "", t)
-
-            covered_evs: set[str] = set()
-            seen_cores: list[str] = []
-            seen_chat_episodes: list[tuple[str, float]] = []
-            deferred_same_episode: list[tuple[dict[str, Any], str, str, set[str]]] = []
-
-            for _idx, item in ordered:
-                oid = str(item.get("id") or "")
-                if oid.startswith("event:") and oid[6:] in covered_evs:
-                    continue
-                raw_txt = str(item.get("text") or "")
-                if is_synthetic_user_shell(raw_txt):
-                    continue
-                clue_cap = 210 if oid.startswith("vwin:") else 160
-                txt = _clean_clue_text(raw_txt, max_len=clue_cap)
-                if not txt or is_synthetic_user_shell(strip_machine_shell(txt)):
-                    continue
-                core = _dedup_core(txt)
-                probe = core[:40]
-                if not probe or any(probe in prev or prev[:40] in core for prev in seen_cores):
-                    continue
-
-                item_roots: set[str] = {
-                    str(r).strip()
-                    for r in (item.get("root_source_ids") or [])
-                    if str(r).strip()
-                }
-                if oid.startswith("bel_"):
-                    item_roots.update(bel_to_evs.get(oid) or ())
-                elif oid.startswith("event:") and oid[6:]:
-                    item_roots.add(oid[6:])
-
-                # 合并同根源片段（优先并入最近的同根组，不重复占预算坑位）
-                merged_target: dict[str, Any] | None = None
-                if item_roots:
-                    for grp in reversed(clue_groups):
-                        if grp["roots"] & item_roots:
-                            merged_target = grp
-                            break
-
-                if merged_target is not None:
-                    seen_cores.append(core)
-                    merged_target["fragments"].append(txt)
-                    merged_target["roots"].update(item_roots)
-                    if oid:
-                        merged_target["oids"].append(oid)
-                    if oid.startswith("bel_"):
-                        covered_evs.update(bel_to_evs.get(oid) or ())
-                    elif oid.startswith("event:"):
-                        covered_evs.add(oid[6:])
-                    continue
-
-                if len(clue_groups) >= recall_budget:
-                    continue
-
-                # 同场次（60 分钟内 chat_window / dialogue_event）兜底去重
-                obj_kind = str(item.get("object_kind") or "")
-                occ_ts = item.get("occurred_at")
-                is_chat = obj_kind in ("chat_window", "dialogue_event") or oid.startswith(("vwin:", "event:"))
-                if is_chat and isinstance(occ_ts, (int, float)) and not isinstance(occ_ts, bool) and occ_ts > 0:
-                    src_sess = str(item.get("source_session") or "")
-                    if any(
-                        (not src_sess or not ps or src_sess == ps) and abs(float(occ_ts) - pt) <= 3600.0
-                        for ps, pt in seen_chat_episodes
-                    ):
-                        deferred_same_episode.append((item, txt, core, item_roots))
-                        continue
-                    seen_chat_episodes.append((src_sess, float(occ_ts)))
-
-                seen_cores.append(core)
-                if oid.startswith("bel_"):
-                    covered_evs.update(bel_to_evs.get(oid) or ())
-                elif oid.startswith("event:"):
-                    covered_evs.add(oid[6:])
-                k = kind_zh.get(item.get("kind") or "", "线索")
-                clue_groups.append(
-                    {
-                        "kind": k,
-                        "oids": [oid] if oid else [],
-                        "roots": item_roots,
-                        "fragments": [txt],
-                    }
-                )
-
-            # 若去重后仍不足 recall_budget，放宽同场次限制顺位兜底补齐
-            if len(clue_groups) < recall_budget and deferred_same_episode:
-                for item, txt, core, item_roots in deferred_same_episode:
-                    if len(clue_groups) >= recall_budget:
-                        break
-                    oid = str(item.get("id") or "")
-                    if item_roots and any(grp["roots"] & item_roots for grp in clue_groups):
-                        continue
-                    seen_cores.append(core)
-                    k = kind_zh.get(item.get("kind") or "", "线索")
-                    clue_groups.append(
-                        {
-                            "kind": k,
-                            "oids": [oid] if oid else [],
-                            "roots": item_roots,
-                            "fragments": [txt],
-                        }
-                    )
-
-            m_lines = ["【相关记忆线索】"]
-            recall_audit_ids: list[str] = []
-            emitted_groups: list[dict[str, Any]] = []
-            for grp in clue_groups:
-                rendered_clue = _join_clue_fragments(grp["fragments"], max_len=220)
-                if not rendered_clue:
-                    continue
-                m_lines.append(f"- [{grp['kind']}] {rendered_clue}")
-                recall_audit_ids.extend(grp["oids"])
-                emitted_groups.append(grp)
-                shown_recall += 1
-            if len(m_lines) > 1:
-                sections.append("\n".join(m_lines))
-            if use_cooldown and emitted_groups:
-                self._record_session_injections(sid, current_turn, emitted_groups)
-        else:
-            recall_audit_ids = []
-
-        context_text = ""
-        if sections:
-            body = "\n".join(sections)
-            if len(body) > max_chars:
-                if max_chars >= 4:
-                    body = body[: max_chars - 3].rstrip() + "..."
-                else:
-                    body = body[: max(0, max_chars)]
-            context_text = (
-                "<心智>\n"
-                + body
-                + "\n（自然记得就行，别背原文、别提这个标签；记不清就说记不清。）\n"
-                + "</心智>"
-            )
-
-        abstain_meta = ((recall_res.get("provenance") or {}).get("abstain") or {}) if isinstance(recall_res, dict) else {}
-        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        return {
-            "ok": True,
-            "context_text": context_text,
-            "recall_count": shown_recall,
-            "recall_ids": recall_audit_ids,
-            "abstained": bool(abstain_meta.get("abstained", False)),
-            "abstain_reason": abstain_meta.get("reason") or "",
-            "attention_count": len(attn_entries),
-            "emotion_gate": (emo_res or {}).get("gate"),
-            "emotion_state": (emo_res or {}).get("state"),
-            "elapsed_ms": elapsed_ms,
-        }
+        ctx = mr.context_for(session_scope or self.session_scope, query,
+                             speaker_id=self.owner_id, budget=40)
+        lines = []
+        rows = mr.recall_tool_beliefs(ctx, set(exclude_ids))
+        for row in rows:
+            fact = _clean_clue_text(row["restatement"], max_len=136)
+            if not fact or is_synthetic_user_shell(fact):
+                continue
+            label = {"reported": "对方说过", "looked_up": "查到的资料"}.get(
+                row["epistemic_kind"], "推测·未核实")
+            fact = fact.replace("<", "＜").replace(">", "＞")
+            # Node 对整块另有 700 字节硬上限，避免两条长中文命题被一起丢弃。
+            if len(rows) == 2 and len(fact.encode()) > 300:
+                fact = truncate_clue(fact, len(fact.encode()[:285].decode(errors="ignore")))
+            lines.append(f"- [{label}] " + fact)
+            result["recall_ids"].append(row["object_id"])
+        if lines:
+            result["context_text"] = "<心智联想>\n" + "\n".join(lines) + "\n</心智联想>"
+        return result
 
     def stats(self) -> dict[str, Any]:
         self._bind_env()

@@ -66,7 +66,7 @@ def _candidate_plan(candidate, kind, text, verdict, reasons, subject_ref, confid
     }
 
 
-def commit(candidate, window, now=None):
+def commit(candidate, window, now=None, *, belief_update=None):
     """单一认知写入入口。返回只读投影，绝不返回账本句柄。
 
     candidate: M01 信封（object_kind/object_id/content/recorded_at/
@@ -120,6 +120,7 @@ def commit(candidate, window, now=None):
         'object_ids': {}, 'spans': spans, 'subject_ref': subject_ref,
         'subject_basis': subject_basis, 'candidate_confidence': confidence,
         'provenance_decision': provenance['decision'] if provenance else None,
+        'missing_modifiers': provenance['missing_modifiers'] if provenance else [],
     }
 
     if decision in ('quarantine', 'reject'):
@@ -147,6 +148,7 @@ def commit(candidate, window, now=None):
             'confidence': None,
             'source': str(cand.get('source') or 'cognition_writer'),
             'spans': spans,
+            'update': belief_update,
         }}
     elif kind == 'episode':
         occurred = cand.get('occurred_at')
@@ -170,4 +172,7 @@ def commit(candidate, window, now=None):
         # unknown_kind 到不了 accept；防御性出声，而不是静默丢弃。
         raise ValueError('unhandled cognition kind: %s' % kind)
     projection['object_ids'] = self_model.write_cognition_transaction(plan)
+    if belief_update is not None:
+        projection['superseded_ids'] = projection['object_ids'].pop('superseded_ids', [])
+        projection['belief_inserted'] = projection['object_ids'].pop('belief_inserted', False)
     return projection

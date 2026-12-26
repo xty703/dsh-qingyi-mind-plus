@@ -23,6 +23,7 @@ R01（retrieval_objects）把五个库投影成同一种检索描述并做硬过
 假，历史仍可回顾，X16）。
 """
 import math
+import re
 import time
 
 import text_tokens
@@ -36,11 +37,27 @@ BELIEF_BOOST = 0.8
 TIME_HALF_LIFE_SECONDS = 7 * 86400.0
 _DEFAULT_BUDGET = 32
 
-# RRF 多路融合默认参数（词法+事实权重 与 旁路语义向量融合）
+# 标准 BM25 词频饱和与文档长度归一化参数
+BM25_K1 = 1.2
+BM25_B = 0.55
+
+# RRF 多路融合默认参数（高置信精确词法优先 + 保留高余弦跨词语义召回）
 RRF_K = 40.0
-RRF_LEX_WEIGHT = 1.0
-RRF_VEC_WEIGHT = 1.0
+RRF_LEX_WEIGHT = 1.10
+RRF_VEC_WEIGHT = 1.00
 RRF_BELIEF_BONUS = 0.006
+
+# 通用中英文否定/约束极性检测（Dense Embedding 对否定极性不敏感，融合时需显式对齐）
+_NEGATION_CUE_RE = re.compile(
+    r"不要|别[再给把用做吃发提说去]|禁止|严禁|切勿|避免|不可|不能|不允许|不得|禁用|忌口?|拒绝|不吃|不用|不做|不发|不再"
+    r"|\b(?:never|avoid|forbid|forbidden|prohibit|prohibited|don't|do\s+not|must\s+not|cannot|can't|no\s+longer)\b",
+    re.IGNORECASE,
+)
+_CONSTRAINT_QUERY_RE = re.compile(
+    r"禁忌|忌口?|限制|禁止|严禁|不能|不要|不可|不允许|不得|避免|切勿|注意事项"
+    r"|\b(?:never|avoid|forbid|forbidden|prohibit|prohibited|restrict|restriction|don't|do\s+not|must\s+not|cannot|can't)\b",
+    re.IGNORECASE,
+)
 
 
 def _budget(ctx):
@@ -153,30 +170,119 @@ def _time(item, ctx):
     return math.pow(0.5, age / TIME_HALF_LIFE_SECONDS)
 
 
-def _lexical(text, query_tokens):
-    """词法线索：查询词集被条目覆盖的比例。支持均权集合或加权词典（实体权重高于外壳/软意图词）。"""
-    if not query_tokens:
+def _bm25_tf_factor(tf, dl, avgdl, *, k1=BM25_K1, b=BM25_B):
+    if tf <= 0:
         return 0.0
-    item_tokens = text_tokens.tokens(text)
+    denom = tf + k1 * (1.0 - b + b * (float(dl) / max(1.0, float(avgdl))))
+    return (tf * (k1 + 1.0)) / denom if denom > 0.0 else 0.0
+
+
+def _build_bm25_stats(items, query_tokens):
+    """基于候选批内统计文档平均长度 avgdl 与查询词文档频次 df。"""
+    n_docs = len(items)
+    if n_docs == 0:
+        return None
+    q_keys = set(query_tokens.keys()) if isinstance(query_tokens, dict) else set(query_tokens or ())
+    df = {}
+    total_dl = 0
+    doc_counts = {}
+    for idx, it in enumerate(items):
+        counts = text_tokens.token_counts(_item_text(it))
+        dl = sum(counts.values())
+        doc_counts[idx] = (counts, dl)
+        total_dl += dl
+        for tok in q_keys:
+            if tok in counts:
+                df[tok] = df.get(tok, 0) + 1
+    avgdl = max(1.0, total_dl / max(1, n_docs))
+    return {'N': n_docs, 'avgdl': avgdl, 'df': df, 'doc_counts': doc_counts}
+
+
+def _lexical_with_coverage(text, query_tokens, *, bm25_stats=None, doc_counts=None):
+    """返回 (fused_lexical_score, raw_coverage)：
+    - fused_lexical_score：查询覆盖率与标准 BM25（IDF + TF 饱和 + 文档长度归一化）融合，
+      既防止长文档仅靠字多淹没精准短句，又保护完整覆盖所有查询词的精确长句不被误压；
+    - raw_coverage：原始查询词加权覆盖率 [0, 1]，供 CRAG 拒答门避免因文档偏长产生误拒答。
+    """
+    if not query_tokens:
+        return 0.0, 0.0
+    if doc_counts is not None:
+        counts, dl = doc_counts
+    else:
+        counts = text_tokens.token_counts(text)
+        dl = sum(counts.values())
+    if not counts or dl <= 0:
+        return 0.0, 0.0
+
     if isinstance(query_tokens, dict):
-        total_w = sum(float(w) for w in query_tokens.values() if w > 0)
-        if total_w <= 0:
-            return 0.0
-        hit_w = sum(float(w) for tok, w in query_tokens.items() if w > 0 and tok in item_tokens)
-        return hit_w / total_w
-    return text_tokens.overlap(query_tokens, item_tokens) / len(query_tokens)
+        items_iter = [(tok, float(w)) for tok, w in query_tokens.items() if w > 0]
+    else:
+        items_iter = [(tok, 1.0) for tok in query_tokens]
+    if not items_iter:
+        return 0.0, 0.0
+
+    if bm25_stats:
+        n_docs = max(1, int(bm25_stats.get('N') or 1))
+        avgdl = max(1.0, float(bm25_stats.get('avgdl') or dl))
+        df_map = bm25_stats.get('df') or {}
+        use_idf = n_docs >= 3
+        b_param = BM25_B
+    else:
+        n_docs = 1
+        avgdl = max(float(dl), 32.0)
+        df_map = {}
+        use_idf = False
+        b_param = 0.35
+
+    total_w = 0.0
+    hit_w = 0.0
+    cov_total = 0.0
+    cov_hit = 0.0
+    for tok, w in items_iter:
+        cov_total += w
+        if use_idf:
+            df = int(df_map.get(tok, 0))
+            idf = 0.25 + math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5))
+        else:
+            idf = 1.0
+        eff_w = w * idf
+        total_w += eff_w
+        tf = counts.get(tok, 0)
+        if tf > 0:
+            cov_hit += w
+            hit_w += eff_w * _bm25_tf_factor(tf, dl, avgdl, k1=BM25_K1, b=b_param)
+    raw_cov = (cov_hit / cov_total) if cov_total > 0.0 else 0.0
+    bm25_norm = (hit_w / total_w) if total_w > 0.0 else 0.0
+    fused = min(1.30, 0.40 * raw_cov + 0.60 * bm25_norm)
+    return fused, raw_cov
 
 
-def score_item(item, ctx):
+def _lexical(text, query_tokens, *, bm25_stats=None, doc_counts=None):
+    return _lexical_with_coverage(text, query_tokens, bm25_stats=bm25_stats, doc_counts=doc_counts)[0]
+
+
+def score_item(item, ctx, *, _bm25_stats=None, _doc_counts=None, _query_tokens=None):
     """给一条 R01 统一对象打融合分。返回副本，绝不改调用方的投影。"""
     row = dict(item)
     match = dict(row.get('match') or {})
     text = _item_text(row)
-    query_tokens = text_tokens.query_terms_weighted(str(ctx.get('query_text') or ''))
+    if _query_tokens is not None:
+        query_tokens = _query_tokens
+    else:
+        query_tokens = text_tokens.query_terms_weighted(str(ctx.get('query_text') or ''))
+        rare_names = ctx.get("rare_names", ())
+        for name in rare_names:
+            query_tokens[name] = 6.0
+    rare_names = ctx.get("rare_names", ())
+    lex_score, lex_cov = _lexical_with_coverage(
+        text, query_tokens, bm25_stats=_bm25_stats, doc_counts=_doc_counts
+    )
     raw = {'entity': _entity(row, ctx, text),
            'person': _person(row, ctx),
            'time': _time(row, ctx),
-           'lexical': _lexical(text, query_tokens)}
+           'lexical': lex_score}
+    if rare_names and any(name in text.lower() for name in rare_names):
+        raw["entity"] = max(raw["entity"], 1.0)
     parts = {clue: round(WEIGHTS[clue] * raw[clue], 4) for clue in CLUES}
     clues = [str(c) for c in (match.get('clues') or [])]
     for clue in CLUES:
@@ -191,6 +297,7 @@ def score_item(item, ctx):
     match['source_parts'] = dict(match.get('score_parts') or {})
     match['clues'] = clues
     match['score_parts'] = parts
+    match['lex_coverage'] = round(lex_cov, 4)
     match['belief_boost'] = round(belief_boost, 4)
     match['score'] = round(sum(parts.values()) + belief_boost, 4)
     row['match'] = match
@@ -202,6 +309,46 @@ def _occurred(item):
     return float(value) if _is_number(value) else 0.0
 
 
+_GENERIC_TERMS = frozenset(
+    "a an and are at do for from has have in is it my of on or the to was we what when where "
+    "which who with you your current latest now 当前 目前 现在 最新 "
+    "其实 还是 到底 我还 我也 要不 不要 还有 实际 感觉 肯定 但是 出来 不到 这个 那个 咱这".split()
+)
+
+
+def mark_relevant_beliefs(items, weights):
+    """Require a direct match on the fact itself, not just its source quote."""
+    stop = _GENERIC_TERMS | text_tokens.QUERY_FRAME_STOP_TERMS | text_tokens.stopwords()
+    useful = {t: w for t, w in weights.items() if w >= 1 and len(t) >= 2 and t not in stop}
+    total = sum(useful.values())
+    for item in items:
+        if (item.get('object_kind') != 'belief' or item.get('validity') != 'valid'
+                or item.get('legacy') or not item.get('current', True)):
+            continue
+        tokens = text_tokens.tokens(item.get('restatement') or '')
+        hits = useful.keys() & tokens
+        if not hits:
+            continue
+        weights_hit = [useful[t] for t in hits]
+        cosine = (item.get('match') or {}).get('raw_cosine') or 0
+        # 长句可由原始余弦佐证一个实词；通用名称和来源引文不能单独触发保底。
+        semantic = cosine >= 0.60 and any(t not in text_tokens._GENERIC_NAMES for t in hits)
+        if semantic or sum(weights_hit) >= 0.30 * total or (len(hits) >= 2 and max(weights_hit) > 1):
+            item['match'] = dict(item.get('match') or {}, direct_belief_match=True)
+
+
+def reserve_belief(rows, budget):
+    """Keep one matching fact through truncation without altering score order."""
+    selected = rows[:budget]
+    if budget and len(rows) > budget:
+        for i, row in enumerate(rows):
+            if (row.get('match') or {}).get('direct_belief_match'):
+                if i >= budget:
+                    selected[-1] = row
+                break
+    return selected
+
+
 def recall(items, ctx):
     """R03 初召回：对给定候选集融合打分、排序、按 retrieval_budget 截断。
 
@@ -211,11 +358,20 @@ def recall(items, ctx):
     """
     started = time.time()
     ctx = ctx if isinstance(ctx, dict) else {}
-    rows = [score_item(x, ctx) for x in (items or []) if isinstance(x, dict)]
+    dict_items = [x for x in (items or []) if isinstance(x, dict)]
+    query_tokens = text_tokens.query_terms_weighted(str(ctx.get('query_text') or ''))
+    for name in ctx.get("rare_names", ()):
+        query_tokens[name] = 6.0
+    bm25_stats = _build_bm25_stats(dict_items, query_tokens) if dict_items else None
+    doc_counts_map = bm25_stats['doc_counts'] if bm25_stats else {}
+    rows = [
+        score_item(x, ctx, _bm25_stats=bm25_stats, _doc_counts=doc_counts_map.get(idx), _query_tokens=query_tokens)
+        for idx, x in enumerate(dict_items)
+    ]
     rows.sort(key=lambda r: (-r['match']['score'], -_occurred(r),
                              str(r.get('object_id') or '')))
     budget = max(0, _budget(ctx))
-    selected = rows[:budget]
+    selected = reserve_belief(rows, budget)
     coverage = {clue: sum(1 for r in rows if r['match']['score_parts'][clue] > 0)
                 for clue in CLUES}
     return {
@@ -260,6 +416,17 @@ def dedup_diverse_items(items, *, budget=_DEFAULT_BUDGET, window_seconds=3600.0,
     budget = max(0, int(budget))
     if budget == 0 or not items:
         return []
+
+    # Both lexical and RRF paths reach this point after cooldown filtering.
+    # Promote only one fact before chat/root dedup can consume its slot.
+    # 补捞的六条只竞争一个保底位，剩余候选留到常规混排不足时补位。
+    if any(row.get('object_kind') == 'chat_window' for row in items):
+        items = sorted(items, key=lambda row: bool((row.get('match') or {}).get('belief_quota')))
+    if items[0].get('object_kind') in ('chat_window', 'dialogue_event'):
+        direct = (row for row in items if (row.get('match') or {}).get('direct_belief_match'))
+        best = max(direct, key=lambda row: row['match'].get('raw_cosine', 0), default=None)
+        if best:
+            items = [best] + [row for row in items if row is not best]
 
     kept = []
     deferred = []
@@ -328,11 +495,12 @@ def dedup_diverse_items(items, *, budget=_DEFAULT_BUDGET, window_seconds=3600.0,
     return kept
 
 
-def fuse_rrf(lex_items, vec_items, *, budget=_DEFAULT_BUDGET, k=RRF_K, dedup=True, skip_predicate=None):
+def fuse_rrf(lex_items, vec_items, *, budget=_DEFAULT_BUDGET, k=RRF_K, dedup=True, skip_predicate=None, query_text=''):
     """RRF（Reciprocal Rank Fusion）多路融合：将词法/Ripple 初召回与旁路向量召回合并排序。
 
     原则：
-      - 保留原有词法与事实表高权重（belief 命中词法或高置信语义时给显式加权）；
+      - 精确词法与实体命中享有更高权重，避免低相关语义向量反杀精确词法冠军；
+      - 否定/约束极性感知：查询含否定或约束意图时，对齐候选极性并优先信任词法信号；
       - 当单个词法 event:<id> 被向量 chat_window 覆盖时合并为单条目并叠加双路排名，避免重复占坑；
       - 融合后执行同场次/重叠滑窗/高相似多样性去重（不足 budget 时放宽兜底）；
       - 纯计算无 IO，绝不修改调用方传入对象。
@@ -340,6 +508,9 @@ def fuse_rrf(lex_items, vec_items, *, budget=_DEFAULT_BUDGET, k=RRF_K, dedup=Tru
     started = time.time()
     budget = max(0, int(budget))
     k = max(1.0, float(k))
+    q_str = str(query_text or '')
+    query_has_neg = bool(q_str and _NEGATION_CUE_RE.search(q_str))
+    query_has_constraint = query_has_neg or bool(q_str and _CONSTRAINT_QUERY_RE.search(q_str))
 
     entries = {}
     event_to_key = {}
@@ -375,6 +546,10 @@ def fuse_rrf(lex_items, vec_items, *, budget=_DEFAULT_BUDGET, k=RRF_K, dedup=Tru
 
         if oid in entries:
             ent = entries[oid]
+            # 同一信念在词法路已有副本，保留向量路核验过的命题命中。
+            for key in ('direct_belief_match', 'raw_cosine', 'belief_quota'):
+                if key in vmatch:
+                    ent['item']['match'][key] = vmatch[key]
             if ent['vec_rank'] is None or vrank < ent['vec_rank']:
                 ent['vec_rank'] = vrank
                 ent['vec_score'] = max(ent['vec_score'], vscore)
@@ -425,18 +600,32 @@ def fuse_rrf(lex_items, vec_items, *, budget=_DEFAULT_BUDGET, k=RRF_K, dedup=Tru
 
         lex_contrib = 0.0
         if lex_rank is not None:
-            if lex_signal >= 1.5:
-                lex_q = 1.15
+            if lex_signal >= 2.1:
+                lex_q = 1.38
+            elif lex_signal >= 1.4:
+                lex_q = 1.12
             elif lex_signal >= 0.8:
-                lex_q = 1.0
+                lex_q = 0.95
             else:
-                lex_q = 0.72
+                lex_q = 0.65
+            if query_has_neg:
+                lex_q *= 1.18
             lex_contrib = (RRF_LEX_WEIGHT * lex_q) / (k + lex_rank)
 
         vec_contrib = 0.0
         if vec_rank is not None:
-            vec_q = max(0.35, min(1.40, (vec_score - 0.25) / 0.32))
+            vec_q = max(0.35, min(1.30, (vec_score - 0.25) / 0.32))
+            if lex_rank is None and vec_score < 0.50:
+                vec_q *= 0.80
             vec_contrib = (RRF_VEC_WEIGHT * vec_q) / (k + vec_rank)
+
+        if query_has_constraint:
+            item_has_neg = bool(_NEGATION_CUE_RE.search(_item_text(item)))
+            if item_has_neg:
+                lex_contrib *= 1.25
+                vec_contrib *= 1.15
+            elif lex_rank is None or lex_signal < 1.5:
+                vec_contrib *= 0.70
 
         belief_bonus = 0.0
         if is_belief and (

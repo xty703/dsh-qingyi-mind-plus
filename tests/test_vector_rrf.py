@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 ENGINE_DIR = PLUGIN_DIR / "engine"
@@ -52,10 +53,37 @@ class VectorIndexAndRrfTests(unittest.TestCase):
         except Exception as exc:
             self.skipTest(f"optional onnxruntime/numpy not installed: {exc}")
 
+    def test_post_tool_paraphrase_uses_existing_index_without_chat_windows(self) -> None:
+        self._require_vector_runtime()
+        fact = "他家养猫"
+        query = "他养了只猫咪"
+        bid = self.svc.commit_belief(fact, quote=fact, source_text=fact)["projection"]["object_ids"]["belief"]
+        self.svc.record_turn(query, "这条聊天记录不应被联想注入")
+        index = vi.get_index(self.db_path)
+        with patch.dict(os.environ, QINGYI_TOOL_MIN_COS="0.70"):
+            scores = index.query_belief_cosines(query, as_of_time=1e10)
+            self.assertEqual({bid}, set(scores))
+            self.assertGreater(scores[bid], 0.70)
+            self.assertEqual([bid], self.svc.recall_for_tool(query)["recall_ids"])
+            self.assertEqual([], self.svc.recall_for_tool(query, exclude_ids=[bid])["recall_ids"])
+            self.assertEqual([], self.svc.recall_for_tool("天文学 银河系 星云 宇宙红移")["recall_ids"])
+        with patch.dict(os.environ, QINGYI_VECTOR_ENABLED="0"):
+            self.assertEqual([], self.svc.recall_for_tool(query)["recall_ids"])
+
+    def test_write_alert_finds_paraphrase_without_shared_bigrams(self) -> None:
+        self._require_vector_runtime()
+        old = self.svc.commit_belief("他家养猫")
+        other = self.svc.commit_belief("周末去海边骑车")
+        self.assertEqual([], other["similar_active_beliefs"])
+        result = self.svc.commit_belief("他养了只猫咪")
+        self.assertEqual([old["projection"]["object_ids"]["belief"]],
+                         [h["id"] for h in result["similar_active_beliefs"]])
+        self.assertEqual([], result["superseded_ids"])
+
     def test_vectors_sqlite_stores_zero_text_columns(self) -> None:
         self._require_vector_runtime()
         now = 1796000000.0
-        secret_text = "秘密测试原话：我的小橘猫糯米喜欢在键盘上踩奶"
+        secret_text = "秘密测试原话：我的布偶猫团子喜欢在键盘上踩奶"
         self.svc.commit_belief(
             secret_text,
             quote=secret_text,
@@ -80,7 +108,7 @@ class VectorIndexAndRrfTests(unittest.TestCase):
             rows = conn.execute("SELECT doc_key, item_type, ref_ids_json FROM vec_items").fetchall()
             self.assertGreaterEqual(len(rows), 2)
             for dk, itype, refs in rows:
-                self.assertNotIn("糯米", dk + refs)
+                self.assertNotIn("团子", dk + refs)
                 self.assertNotIn("铜锅涮肉", dk + refs)
         finally:
             conn.close()
@@ -130,9 +158,9 @@ class VectorIndexAndRrfTests(unittest.TestCase):
     def test_graceful_degradation_on_bad_model_path(self) -> None:
         now = 1796000000.0
         self.svc.commit_belief(
-            "他的猫叫糯米，是一只小橘猫",
-            quote="猫叫糯米，是一只小橘猫",
-            source_text="我的猫叫糯米，是一只小橘猫",
+            "他的猫叫团子，是一只布偶猫",
+            quote="猫叫团子，是一只布偶猫",
+            source_text="我的猫叫团子，是一只布偶猫",
             now=now - 100,
         )
         # 故意把模型路径指向不存在目录，验证优雅降级回原版关键词检索
@@ -141,7 +169,7 @@ class VectorIndexAndRrfTests(unittest.TestCase):
         res = self.svc.search_memory("我的猫叫什么", budget=4, now=now)
         self.assertTrue(res["ok"])
         joined = "\n".join(x["text"] for x in res["selected"])
-        self.assertIn("糯米", joined)
+        self.assertIn("团子", joined)
 
 
 if __name__ == "__main__":

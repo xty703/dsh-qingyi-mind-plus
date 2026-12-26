@@ -43,7 +43,7 @@ class NoiseInterceptionTests(unittest.TestCase):
         now = 1796000000.0
         noisy_inputs = [
             "【自己醒的】现在是早上九点，看看有什么待办",
-            "[SCHEDULE REMINDER BATCH] 2 pending reminders for default",
+            "[SCHEDULE REMINDER BATCH] 2 pending reminders for companion",
             "Agent sub_9981 finished: 已完成电脑配置调研并生成报告",
             "Background subagent worker-2 completed successfully with 0 errors",
         ]
@@ -316,8 +316,8 @@ class ScoringWeightTuningTests(unittest.TestCase):
         now = 1796000000.0
         ctx = ro.query_context(
             query_text="烧饼夹里脊配豆浆",
-            recipient_scope="private:default",
-            allowed_source_scopes=["private:default"],
+            recipient_scope="private:companion",
+            allowed_source_scopes=["private:companion"],
             as_of_time=now,
         )
         irrelevant_belief = ro._item(
@@ -325,7 +325,7 @@ class ScoringWeightTuningTests(unittest.TestCase):
             "belief",
             "cognition",
             "今天天气晴朗微风",
-            source_session="private:default",
+            source_session="private:companion",
             visibility="private",
             occurred_at=now - 60,
             validity="valid",
@@ -335,7 +335,7 @@ class ScoringWeightTuningTests(unittest.TestCase):
             "dialogue_event",
             "event",
             "刚才买了烧饼夹里脊配豆浆",
-            source_session="private:default",
+            source_session="private:companion",
             visibility="private",
             occurred_at=now - 10 * 86400,
             validity="valid",
