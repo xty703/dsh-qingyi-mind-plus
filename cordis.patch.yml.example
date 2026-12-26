@@ -4,12 +4,12 @@
       name: 'dsh-qingyi-mind'
       config:
         enabled: true
-        # 仅在指定工作区生效；留空字符串表示对所有工作区生效
-        scopeCwd: ''
+        # 必填：绑定的工作区绝对路径（须为已存在目录，防止跨工作区误注入）
+        scopeCwd: '/path/to/your/workspace'
         # 会话隔离作用域标识
         sessionScope: 'private:default'
-        # SQLite 主库路径（同目录下会自动生成纯索引旁路库 vectors.sqlite）
-        dbPath: './data/mind.sqlite'
+        # 必填：SQLite 主库绝对路径（同目录下会自动生成纯索引旁路库 vectors.sqlite）
+        dbPath: '/path/to/your/mind.sqlite'
         # 可选：Python 可执行文件路径，默认使用系统 PATH 中的 python
         pythonPath: 'python'
         # 可选：插件运行日志文件路径；留空则不写文件日志
@@ -18,4 +18,15 @@
         recallBudget: 4
         attentionBudget: 4
         maxChars: 1500
+        # v4 Bento 只读可视化面板：开启后随 DSH 自动拉起并在左侧边栏注册「清漪记忆」入口
+        viewerEnabled: true
+        # 只读面板监听端口（仅绑定 127.0.0.1，只接受 GET，SQLite 以 mode=ro 只读打开）
+        viewerPort: 8765
+        # 面板运行模式：'live'（直连本地只读库，无库时自动回退演示数据）或 'demo'（内置脱敏演示数据）
+        viewerMode: 'live'
+        # 可选：单发图片且无配文时，调用外部视觉模型生成 15–35 字摘要以触发本地记忆召回（未配密钥时自动跳过）
+        # visionBaseUrl: 'https://api.deepseek.com/chat/completions'
+        # visionModel: 'deepseek-flash'
+        # visionApiKey: ''   # 留空时默认依次读取环境变量 DEEPSEEK_API_KEY 或 ~/.dsh/.credentials.yaml
+        # visionTimeoutMs: 2500
         order: 902

@@ -14,14 +14,12 @@ import { fileURLToPath } from 'node:url'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const DEFAULT_WORKER_PATH = path.resolve(__dirname, 'engine', 'worker.py')
-const DEFAULT_DB_PATH = process.env.MIND_DB_PATH || path.resolve(__dirname, 'data', 'mind.sqlite')
-const DEFAULT_PYTHON_PATH = process.platform === 'win32' ? 'python' : 'python3'
-
 export class MindWorkerClient {
   constructor(opts = {}) {
-    this.pythonPath = opts.pythonPath || DEFAULT_PYTHON_PATH
+    this.pythonPath = opts.pythonPath || 'python'
     this.workerPath = opts.workerPath || DEFAULT_WORKER_PATH
-    this.dbPath = opts.dbPath || DEFAULT_DB_PATH
+    if (!opts.dbPath || !path.isAbsolute(opts.dbPath)) throw new Error('missing_absolute_db_path')
+    this.dbPath = opts.dbPath
     this.sessionScope = opts.sessionScope || 'private:default'
     this.startupTimeoutMs = Number(opts.startupTimeoutMs) || 4000
     this.defaultTimeoutMs = Number(opts.defaultTimeoutMs) || 2500
@@ -34,6 +32,7 @@ export class MindWorkerClient {
     this.pending = new Map()
     this.seq = 0
     this.disposed = false
+    this.stopPromise = null
     this.lastCrashAt = 0
   }
 
@@ -45,6 +44,7 @@ export class MindWorkerClient {
     if (this.disposed) throw new Error('worker_disposed')
     if (this.readyPromise && this.isRunning()) return this.readyPromise
 
+    if (this.proc) this._teardown(this.proc, new Error('worker_closed'), true)
     const now = Date.now()
     if (this.lastCrashAt && now - this.lastCrashAt < this.restartBackoffMs) {
       throw new Error('worker_restart_backoff')
@@ -78,8 +78,12 @@ export class MindWorkerClient {
       const startupTimer = setTimeout(() => {
         if (!settled) {
           settled = true
+          if (this.disposed) {
+            reject(new Error('worker_stopped'))
+            return
+          }
           this.onLog('warn', 'worker startup timeout')
-          this._teardown(new Error('worker_startup_timeout'), true)
+          this._teardown(proc, new Error('worker_startup_timeout'), true)
           reject(new Error('worker_startup_timeout'))
         }
       }, this.startupTimeoutMs)
@@ -90,23 +94,27 @@ export class MindWorkerClient {
         if (msg) this.onLog('warn', 'worker stderr: ' + msg.slice(0, 300))
       })
 
-      proc.on('error', (err) => {
+      const onError = (err) => {
+        // During shutdown the exit listener and grace timer own cleanup.
+        if (this.disposed) return
         clearTimeout(startupTimer)
         this.onLog('warn', 'worker error: ' + (err?.message || String(err)))
-        this._teardown(err, true)
+        this._teardown(proc, err, true)
         if (!settled) {
           settled = true
           reject(err)
         }
-      })
+      }
+      proc.on('error', onError)
+      proc.stdin.on('error', onError)
 
       proc.on('exit', (code, signal) => {
         clearTimeout(startupTimer)
         const err = new Error(`worker_exited(code=${code},signal=${signal})`)
-        if (!this.disposed) {
+        if (proc === this.proc && !this.disposed) {
           this.onLog('warn', err.message)
         }
-        this._teardown(err, !this.disposed)
+        this._teardown(proc, err, !this.disposed, false)
         if (!settled) {
           settled = true
           reject(err)
@@ -116,6 +124,7 @@ export class MindWorkerClient {
       const rl = createInterface({ input: proc.stdout, crlfDelay: Infinity })
       this.rl = rl
       rl.on('line', (line) => {
+        if (proc !== this.proc) return
         const trimmed = String(line || '').trim()
         if (!trimmed) return
         let msg
@@ -146,7 +155,10 @@ export class MindWorkerClient {
   }
 
   async call(op, params = {}, timeoutMs = this.defaultTimeoutMs) {
-    await this.ensureStarted()
+    const ready = this.ensureStarted()
+    const proc = this.proc
+    await ready
+    if (this.disposed || proc !== this.proc) throw new Error('worker_closed')
     if (!this.isRunning() || !this.proc?.stdin?.writable) {
       throw new Error('worker_not_writable')
     }
@@ -162,7 +174,7 @@ export class MindWorkerClient {
 
       this.pending.set(id, { resolve, reject, timer })
       try {
-        this.proc.stdin.write(payload, 'utf8')
+        proc.stdin.write(payload, 'utf8')
       } catch (err) {
         clearTimeout(timer)
         this.pending.delete(id)
@@ -171,7 +183,8 @@ export class MindWorkerClient {
     })
   }
 
-  _teardown(reason, markCrash) {
+  _teardown(proc, reason, markCrash, terminate = true) {
+    if (proc !== this.proc) return
     if (markCrash) this.lastCrashAt = Date.now()
     const err = reason instanceof Error ? reason : new Error(String(reason || 'worker_closed'))
     for (const [, item] of this.pending) {
@@ -183,23 +196,40 @@ export class MindWorkerClient {
       this.rl?.close()
     } catch {}
     this.rl = null
-    const p = this.proc
     this.proc = null
     this.readyPromise = null
-    if (p && !p.killed && p.exitCode === null) {
+    if (terminate && !proc.killed && proc.exitCode === null && proc.signalCode == null) {
       try {
-        p.kill()
+        proc.kill()
       } catch {}
     }
   }
 
-  async stop() {
+  stop(timeoutMs = 1500) {
+    if (this.stopPromise) return this.stopPromise
     this.disposed = true
-    if (this.isRunning() && this.proc?.stdin?.writable) {
+    const proc = this.proc
+    if (!proc) return Promise.resolve()
+    this.stopPromise = new Promise(resolve => {
+      const onExit = () => finish(false)
+      const finish = (timedOut) => {
+        clearTimeout(timer)
+        proc.off('exit', onExit)
+        proc.off('close', onExit)
+        this._teardown(proc, new Error('worker_stopped'), false, timedOut)
+        resolve()
+      }
+      const timer = setTimeout(finish, timeoutMs, true)
+      proc.once('exit', onExit)
+      proc.once('close', onExit)
       try {
-        this.proc.stdin.write(JSON.stringify({ id: 'bye', op: 'shutdown', params: {} }) + '\n')
-      } catch {}
-    }
-    this._teardown(new Error('worker_stopped'), false)
+        if (proc.stdin.writable) {
+          proc.stdin.end(JSON.stringify({ id: 'bye', op: 'shutdown', params: {} }) + '\n')
+        }
+      } catch {
+        // Give a worker already shutting down until the deadline to exit.
+      }
+    })
+    return this.stopPromise
   }
 }

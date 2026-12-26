@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" fill="none">
+  <defs>
+    <linearGradient id="qy-tile" x1="16" y1="0" x2="16" y2="32" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2F5A55" />
+      <stop offset="1" stop-color="#1A3431" />
+    </linearGradient>
+    <linearGradient id="qy-sheen" x1="16" y1="0" x2="16" y2="16" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.14" />
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0" />
+    </linearGradient>
+  </defs>
+  <rect width="32" height="32" rx="8.5" fill="url(#qy-tile)" />
+  <rect x="0.5" y="0.5" width="31" height="31" rx="8" stroke="url(#qy-sheen)" />
+  <path d="M16 6.8C16 6.8 13.5 9.9 13.5 11.85a2.5 2.5 0 0 0 5 0C18.5 9.9 16 6.8 16 6.8Z" fill="#F3EFE6" />
+  <ellipse cx="16" cy="20.6" rx="4.6" ry="1.45" stroke="#F3EFE6" stroke-width="1.25" />
+  <path d="M7.2 20.6a8.8 3.1 0 0 0 17.6 0" stroke="#F3EFE6" stroke-opacity="0.55" stroke-width="1.15" stroke-linecap="round" />
+  <path d="M3.9 21.1a12.1 4.5 0 0 0 24.2 0" stroke="#F3EFE6" stroke-opacity="0.22" stroke-width="1.05" stroke-linecap="round" />
+</svg>

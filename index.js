@@ -4,193 +4,59 @@
  * 挂载的四条生命周期：
  *   1. 每轮收到用户消息前（agent/inbox/inserted + session/event）：
  *      调用常驻 Python worker 做 Ripple 涟漪检索 + 承诺/目标注意力（goal_attention）
- *      + 情绪动力学衰减与克制表达门，拼成紧凑 <心智> 块挂进 systemPrompt.context()；
+ *      + 情绪动力学衰减与克制表达门，拼成紧凑 <心智> 块仅追加到本轮用户消息副本；
  *   2. 每轮回合结束时（agent/turn-stopping）：
  *      绝不阻塞 serial 回合关闭，同步摘取本轮问答后通过 setImmediate 投递带外队列，
  *      调用单一写入者 record_turn 落账事件并推进 shadow-v2 情绪；
- *   3. 暴露给 Agent 主动调用的 4 个干净工具（ctx.inject(['tools'])）：
- *      - mind_remember：经单一写入者记一条承诺、目标或信念
- *      - mind_complete：完成或取消一条承诺/目标
- *      - mind_explain：查某条记忆/信念的完整因果证据链
- *      - mind_recall：主动 Ripple 涟漪检索 + 查看未完成承诺
- *   4. 严格容错（Fail-Open）：
- *      worker 挂了、超时或返回异常时，只记日志并退化为空上下文，绝不影响正常聊天。
+ *   3. 暴露给助手主动调用的心智工具（mind_tools.js）：
+ *      mind_remember / mind_revise / mind_complete / mind_explain / mind_recall；
+ *   4. 可选只读可视化面板（viewer_server.js）与严格 Fail-Open 容错。
  */
-import { appendFileSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import { appendFileSync, statSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { MindWorkerClient } from './client.js'
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url))
+import { createVisionBridge, imageForRecall } from './vision_bridge.js'
+import {
+  CONTEXT_SOURCES,
+  CORDIS_CONTEXT,
+  SILENT_TURN_SOURCES,
+  SUMMARY,
+  TOPIC_CHANGE,
+  anchorsOf,
+  cleanInput,
+  extractText,
+  findRealTrailingUserIndex,
+  followupHints,
+  hasChildContext,
+  isReadTool,
+  isSyntheticHarnessText,
+  matchesWorkspace,
+  metadata,
+  normWinPath,
+  noteCompression,
+  normalize,
+  postToolState,
+  readToolIndex,
+  sessionIdOf,
+  stripInjectedTags,
+  toolRecallBody,
+  trailingImageIndex,
+} from './input_helpers.js'
+import { registerMindTools } from './mind_tools.js'
+import { createViewerLauncher } from './viewer_server.js'
 
 export const name = 'qingyi-mind'
 
-export const inject = { systemPrompt: null, agents: null, sessions: null, timer: null, llm: null }
-
-const CONTEXT_SOURCES = new Set(['system', 'plugin', 'compaction', 'context', 'tool', 'idle-wake-fact'])
-const SILENT_TURN_SOURCES = new Set(['idle-wake-fact'])
-
-const DEFAULTS = {
-  enabled: true,
-  pythonPath: process.platform === 'win32' ? 'python' : 'python3',
-  workerPath: path.resolve(__dirname, 'engine', 'worker.py'),
-  dbPath: process.env.MIND_DB_PATH || path.resolve(__dirname, 'data', 'mind.sqlite'),
-  scopeCwd: '',
-  sessionScope: 'private:default',
-  recallBudget: 4,
-  attentionBudget: 4,
-  maxChars: 1500,
-  includeEmotion: true,
-  injectIntoUserTail: true,
-  logFile: '',
-  recallTimeoutMs: 2500,
-  syncFallbackTimeoutMs: 3000,
-  writeTimeoutMs: 2500,
-  order: 902,
-}
-
-function normWinPath(p) {
-  const s = String(p || '').trim()
-  if (!s) return ''
-  const resolved = path.resolve(s).replace(/[\\/]+$/, '')
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
-}
-
-function num(v, fallback, min, max) {
-  const n = Number(v)
-  if (!Number.isFinite(n)) return fallback
-  return Math.min(max, Math.max(min, n))
-}
-
-function normalize(config) {
-  const c = config && typeof config === 'object' ? config : {}
-  const str = (v, d) => (typeof v === 'string' && v.trim() ? v.trim() : d)
-  const rawScopeCwd = typeof c.scopeCwd === 'string' ? c.scopeCwd.trim() : DEFAULTS.scopeCwd
-  return {
-    enabled: c.enabled !== false,
-    pythonPath: str(c.pythonPath, DEFAULTS.pythonPath),
-    workerPath: path.resolve(str(c.workerPath, DEFAULTS.workerPath)),
-    dbPath: path.resolve(str(c.dbPath, DEFAULTS.dbPath)),
-    scopeCwd: rawScopeCwd ? normWinPath(rawScopeCwd) : '',
-    sessionScope: str(c.sessionScope, DEFAULTS.sessionScope),
-    recallBudget: num(c.recallBudget, DEFAULTS.recallBudget, 0, 10),
-    attentionBudget: num(c.attentionBudget, DEFAULTS.attentionBudget, 0, 10),
-    maxChars: num(c.maxChars, DEFAULTS.maxChars, 200, 6000),
-    includeEmotion: c.includeEmotion !== false,
-    injectIntoUserTail: c.injectIntoUserTail !== false,
-    logFile: typeof c.logFile === 'string' ? c.logFile.trim() : DEFAULTS.logFile,
-    recallTimeoutMs: num(c.recallTimeoutMs, DEFAULTS.recallTimeoutMs, 100, 5000),
-    syncFallbackTimeoutMs: num(c.syncFallbackTimeoutMs, DEFAULTS.syncFallbackTimeoutMs, 200, 5000),
-    writeTimeoutMs: num(c.writeTimeoutMs, DEFAULTS.writeTimeoutMs, 300, 10000),
-    order: num(c.order, DEFAULTS.order, 0, 9999),
-  }
-}
-
-function stripInjectedTags(text) {
-  return String(text || '')
-    .replace(/<tail-note>[\s\S]*?<\/tail-note>/gi, ' ')
-    .replace(/<心智>[\s\S]*?<\/心智>/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-}
-
-const EXTRA_HARNESS_PREFIXES = String(process.env.QINGYI_EXTRA_NOISE_PREFIXES || '')
-  .split(/[\r\n,;]+/)
-  .map((s) => s.trim())
-  .filter(Boolean)
-
-/** 跳过 DSH 塞在末尾的系统遥测/提醒/调度/子代理回报壳，定位真正的真人 user 消息 */
-function isSyntheticHarnessText(text) {
-  const t = String(text || '').trimStart()
-  if (
-    t.startsWith('Time sampled while preparing') ||
-    t.startsWith('<system-reminder>') ||
-    t.startsWith('Current runtime context') ||
-    t.startsWith('[model changed:') ||
-    t.startsWith('[conversation so far]') ||
-    t.startsWith('<goal_complete>') ||
-    t.startsWith('A skill is a reusable set of task-specific instructions') ||
-    t.startsWith('【自己醒的】') ||
-    t.startsWith('【后台事实表巡检】') ||
-    t.startsWith('【小脑刚瞄了一眼电脑屏幕】') ||
-    t.startsWith('【状态判断') ||
-    t.startsWith('[CURRENT REQUEST') ||
-    t.startsWith('[SCHEDULE REMINDER BATCH]') ||
-    t.startsWith('【定时提醒') ||
-    t.startsWith('【闹钟提醒') ||
-    t.startsWith('[ALARM') ||
-    t.startsWith('[TIMER') ||
-    t.startsWith('Scheduled task ') ||
-    t.startsWith('Timer fired') ||
-    t.startsWith('Agent ') ||
-    t.startsWith('Background subagent ')
-  ) {
-    return true
-  }
-  return EXTRA_HARNESS_PREFIXES.some((p) => t.startsWith(p))
-}
-
-function findRealTrailingUserIndex(messages) {
-  // 找到最后一条 assistant 之后的区间；若区间内已有 tool 结果则说明是工具中间步，不重复注入
-  let lastAssistantIdx = -1
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i]
-    if (m && m.role === 'assistant') {
-      lastAssistantIdx = i
-      break
-    }
-  }
-  for (let i = messages.length - 1; i > lastAssistantIdx; i--) {
-    const m = messages[i]
-    if (m && m.role === 'tool') return -1
-  }
-  for (let i = messages.length - 1; i > lastAssistantIdx; i--) {
-    const m = messages[i]
-    if (!m || m.role !== 'user') continue
-    const txt = extractText(m)
-    if (!txt || isSyntheticHarnessText(txt)) continue
-    return i
-  }
-  return -1
-}
-
-function extractText(message) {
-  try {
-    const content = message?.content
-    if (typeof content === 'string') return content.trim()
-    if (Array.isArray(content)) {
-      return content
-        .map((b) => {
-          if (typeof b === 'string') return b
-          if (!b || typeof b !== 'object') return ''
-          // 跳过 thinking / reasoning / toolCall 等非正文块，避免 [agy] 内部英文摘要混进助手发言
-          if (b.type && b.type !== 'text') return ''
-          return typeof b.text === 'string' ? b.text : ''
-        })
-        .filter((s) => s && !/^\s*\[agy\]/i.test(s))
-        .join('\n')
-        .trim()
-    }
-    if (typeof message?.text === 'string') return message.text.trim()
-  } catch {}
-  return ''
-}
-
-function sessionIdOf(session) {
-  return typeof session?.id === 'string' ? session.id : ''
-}
-
-function inScope(session, wantCwd) {
-  if (!wantCwd) return true
-  const raw = String(session?.header?.cwd ?? '').trim()
-  if (!raw) return true
-  return normWinPath(raw) === wantCwd
-}
+export const inject = { agents: null, sessions: null, timer: null, llm: null }
 
 export function apply(ctx, config) {
   const cfg = normalize(config)
   if (!cfg.enabled) return
+  const describeImage = createVisionBridge(config, cfg.scopeCwd)
+  const visionInput = (msg, text) => cfg.visionRecallEnabled && cfg.recallBudget > 0 &&
+    (!msg?.source?.kind || ['user', 'qq'].includes(msg.source.kind)) && imageForRecall(msg, cleanInput(text))
 
   const fileLog = (line) => {
     if (!cfg.logFile) return
@@ -207,7 +73,37 @@ export function apply(ctx, config) {
     } catch {}
   }
 
-  log('info', `apply start db=${cfg.dbPath} scope=${cfg.scopeCwd || '*'} tailInject=${cfg.injectIntoUserTail}`)
+  let bound = false
+  try { bound = Boolean(cfg.dbPath && cfg.scopeCwd && statSync(cfg.scopeCwd).isDirectory()) } catch {}
+  if (!bound) {
+    log('warn', '未绑定有效 scopeCwd / dbPath，心智已停用，聊天不受影响。')
+    return
+  }
+  let directory
+  if (ctx[CORDIS_CONTEXT]) ctx.inject(['workingDirectory'], scope => {
+    directory = scope.workingDirectory
+    scope.on('dispose', () => { directory = undefined })
+  })
+  const changedDirs = new Map()
+  function inScope(session, cwd, agent) {
+    try {
+      const sid = sessionIdOf(session)
+      if (cfg.allowedSessions && !cfg.allowedSessions.has(sid)) return false
+      if (!matchesWorkspace(session, cwd, agent)) return false
+      // Runtime ownership is independent of persisted subagent metadata.
+      // DSH 0.2.2 提供 ctx.agents.roots()；DSH 0.3+ 移除 roots()，改用 ctx.agents.list() + header.origin 过滤。
+      if (agent && ctx[CORDIS_CONTEXT]) {
+        if (typeof ctx.agents?.roots === 'function') {
+          if (!ctx.agents.roots().includes(agent)) return false
+        } else if (typeof ctx.agents?.list === 'function') {
+          if (!ctx.agents.list().includes(agent) || agent.session?.header?.origin === 'subagent') return false
+        }
+      }
+      const current = directory ? directory.get(session) : changedDirs.get(sid) ?? session.cwd ?? cwd
+      return typeof current === 'string' && path.isAbsolute(current) && normWinPath(current) === cwd
+    } catch { return false }
+  }
+  log('info', `apply start db=${cfg.dbPath} scope=${cfg.scopeCwd || 'disabled'} tailInject=${cfg.injectIntoUserTail}`)
 
   const worker = new MindWorkerClient({
     pythonPath: cfg.pythonPath,
@@ -215,62 +111,73 @@ export function apply(ctx, config) {
     dbPath: cfg.dbPath,
     sessionScope: cfg.sessionScope,
     defaultTimeoutMs: cfg.recallTimeoutMs,
-    onLog: log,
+    // stderr 和非协议输出可能包含正文或堆栈。
+    onLog: (level, msg) => log(level, msg.startsWith('worker_exited') ? msg : 'worker diagnostic'),
   })
 
-  // 预热 worker（后台静默启动，不阻塞 apply）
-  void worker.ensureStarted().then(
-    (info) => log('info', `worker ready db=${info?.db_path} continuity=${info?.continuity_ok}`),
-    (err) => log('warn', `worker warmup failed (fail-open): ${err?.message || err}`),
-  )
+  // 第一次可信请求才启动 worker。没有匹配会话时不会打开数据库。
+  log('info', '等待匹配工作区的主会话，首次请求时启动心智引擎。')
+  /** 每个会话最近的明确话题、本轮文本和预取结果。 */
+  const turnBuffers = new Map() // sid -> { lastUserText, lastAssistantText, turnSeq, request }
+  const mountedAgents = new Map() // agent -> { offs }
+  // --once 兜底不共享常驻 worker 的内存；两条通道共享首轮状态，避免落账前再次续接。
+  const preparedSessions = new Set()
+  function markPrepared(sid) {
+    preparedSessions.add(sid)
+    if (preparedSessions.size > 500) preparedSessions.delete(preparedSessions.values().next().value)
+  }
+  let beliefGeneration = 0
 
-  /** 每个 agent/session 的最近一轮文本与当前挂载的 <心智> 上下文 */
-  const turnBuffers = new Map() // sid -> { lastUserText, lastAssistantText, turnSeq, lastContextText }
-  const mountedAgents = new Map() // agent -> { offContext, offs }
-  /** 按干净用户文本缓存最近算好的 <心智> 文本，供 llm/stream 0ms 同步读取穿透反重力桥 */
-  const preparedCache = new Map() // cleanText -> { ctxText, ts }
+  function contextParams(text, sid, consumeHandoff = false) {
+    return {
+      user_text: text,
+      query_hints: followupHints(turnBuffers.get(sid), text),
+      compressed: Boolean(turnBuffers.get(sid)?.compressed),
+      request_turn: turnBuffers.get(sid)?.turnId,
+      session_scope: cfg.sessionScope,
+      session_id: sid || undefined,
+      consume_handoff: consumeHandoff,
+      handoff_turns: preparedSessions.has(sid) ? 0 : cfg.handoffTurns,
+      handoff_chars: cfg.handoffChars,
+      user_received_at: turnBuffers.get(sid)?.lastUserText ? turnBuffers.get(sid).receivedAt : undefined,
+      recall_budget: cfg.recallBudget,
+      same_session_exclude_recent_turns: cfg.sameSessionExcludeRecentTurns,
+      attention_budget: cfg.attentionBudget,
+      max_chars: cfg.maxChars,
+      include_emotion: cfg.includeEmotion,
+    }
+  }
+
+  function invalidateBeliefContext() {
+    beliefGeneration++
+    for (const buf of turnBuffers.values()) {
+      buf.request = null
+    }
+  }
   const CACHE_TTL_MS = 120_000
 
-  function setPreparedCache(rawText, ctxText, sid = '') {
-    const key = stripInjectedTags(rawText)
-    if (!key) return
-    const cacheKey = sid ? `${sid}\0${key}` : key
-    const entry = { ctxText: String(ctxText || '').trim(), ts: Date.now() }
-    preparedCache.set(cacheKey, entry)
-    while (preparedCache.size > 48) {
-      const firstKey = preparedCache.keys().next().value
-      if (firstKey !== undefined) preparedCache.delete(firstKey)
-    }
+  const chinaDay = ms => Math.floor((ms + 8 * 3600000) / 86400000)
+
+  // 每个有界 turn buffer 只保留当前请求，Promise 与缓存结果共用同一身份。
+  function sameRequest(req, buf, text) {
+    return req && req.text === text && req.turnId === buf.turnId &&
+      req.day === chinaDay(Date.now()) && req.generation === beliefGeneration &&
+      (!req.finishedAt || Date.now() - req.finishedAt <= CACHE_TTL_MS)
   }
 
-  function getPreparedCache(rawText, sid = '') {
-    const key = stripInjectedTags(rawText)
-    if (!key) return null
-    const cacheKey = sid ? `${sid}\0${key}` : key
-    const hit = preparedCache.get(cacheKey)
-    if (!hit) return null
-    if (Date.now() - hit.ts > CACHE_TTL_MS) {
-      preparedCache.delete(cacheKey)
-      return null
-    }
-    return hit.ctxText
+  function isCurrent(req) {
+    const buf = turnBuffers.get(req.sid)
+    return buf?.request === req && sessionIdOf(req.agent.session) === req.sid && sameRequest(req, buf, req.text) &&
+      inScope(req.agent.session, cfg.scopeCwd, req.agent)
   }
 
-  function prepareSyncFallback(cleanText, sessionId = '') {
+  function prepareSyncFallback({ text, sid, id }) {
     try {
       const t0 = Date.now()
       const payload = JSON.stringify({
         id: 'sync_once',
         op: 'prepare_context',
-        params: {
-          user_text: cleanText,
-          session_scope: cfg.sessionScope,
-          session_id: sessionId || undefined,
-          recall_budget: cfg.recallBudget,
-          attention_budget: cfg.attentionBudget,
-          max_chars: cfg.maxChars,
-          include_emotion: cfg.includeEmotion,
-        },
+        params: contextParams(text, sid),
       })
       const raw = execFileSync(
         cfg.pythonPath,
@@ -295,18 +202,17 @@ export function apply(ctx, config) {
       for (let i = lines.length - 1; i >= 0; i--) {
         try {
           const obj = JSON.parse(lines[i])
-          if (obj && obj.ok && obj.result) {
+          if (obj?.ok && obj.result?.ok !== false && typeof obj.result?.context_text === 'string') {
             const ctxText = String(obj.result.context_text || '').trim()
-            setPreparedCache(cleanText, ctxText, sessionId)
-            log('info', `sync fallback ok (${Date.now() - t0}ms, len=${ctxText.length})`)
-            return ctxText
+            log('info', `sync fallback ok rid=${id} ms=${Date.now() - t0} len=${ctxText.length}`)
+            return obj.result
           }
         } catch {}
       }
-    } catch (err) {
-      log('warn', `sync fallback fail-open: ${err?.message || err}`)
+    } catch {
+      log('warn', `sync fallback failed rid=${id}`)
     }
-    return ''
+    return null
   }
 
   const MAX_TURN_BUFFERS = 128
@@ -318,8 +224,8 @@ export function apply(ctx, config) {
         lastUserText: '',
         lastAssistantText: '',
         turnSeq: 0,
-        lastContextText: '',
-        lastPreparedFor: '',
+        postTool: postToolState(),
+        request: null,
         skipRecordTurn: false,
       }
       turnBuffers.set(sid, b)
@@ -331,142 +237,174 @@ export function apply(ctx, config) {
     return b
   }
 
-  function clearAgentContext(agent) {
-    const entry = mountedAgents.get(agent)
-    if (!entry || !entry.offContext) return
-    try {
-      entry.offContext()
-    } catch {}
-    entry.offContext = null
+  function beginUserTurn(sid, buf, text) {
+    buf.skipRecordTurn = false
+    if (buf.turnId && stripInjectedTags(buf.lastUserText) === stripInjectedTags(text)) return // inbox 和 session/event 可能重复到达
+    buf.postTool = postToolState()
+    if (buf.lastUserText) buf.previous = undefined
+    buf.turnSeq++
+    buf.turnId = sid.slice(0, 80) + ':' + buf.turnSeq + ':' + randomUUID()
+    buf.receivedAt = Date.now() / 1000
+    buf.prewrite = null
+    buf.lastUserText = text
+    buf.lastAssistantText = ''
   }
 
-  async function refreshContextFor(agent, userText) {
-    const sid = sessionIdOf(agent?.session) || String(agent?.id || 'default')
-    if (!inScope(agent?.session, cfg.scopeCwd)) return
-    const text = String(userText || '').trim()
-    if (!text) return
+  // 工具参数不是证据。仅预写当前可信会话经消息钩子验证的原文。
+  async function ensureUserEvent(args, context) {
+    const session = context?.session || context?.agent?.session
+    const sid = sessionIdOf(session) || context?.sessionId
+    if (!sid || !scopedAgent(sid, context)) throw new Error('session unavailable')
+    const id = sid
+    const buf = turnBuffers.get(id)
+    if (!buf?.lastUserText || buf.skipRecordTurn) return
+    const turnId = buf.turnId
+    if (!buf.prewrite) {
+      buf.prewrite = worker.call('record_turn', {
+        user_text: buf.lastUserText, turn_id: turnId, session_id: id,
+        session_scope: cfg.sessionScope, prewrite_only: true, user_received_at: buf.receivedAt,
+      }, cfg.writeTimeoutMs).then(res => {
+        if (!res?.ok || (!res.user_event_id && !res.skipped)) throw new Error('本轮原话落账失败')
+      }).catch(err => {
+        if (buf.turnId === turnId) buf.prewrite = null
+        throw err
+      })
+    }
+    await buf.prewrite
+  }
 
-    const buf = bufOf(sid)
-    const key = `${buf.turnSeq}:${text}`
-    if (buf.lastPreparedFor === key) return
-    buf.lastPreparedFor = key
+  function createRequest(agent, text, buf) {
+    const req = {
+      agent, sid: sessionIdOf(agent.session), text, turnId: buf.turnId,
+      day: chinaDay(Date.now()), generation: beliefGeneration,
+      id: randomUUID(), startedAt: Date.now(),
+    }
+    buf.request = req
+    return req
+  }
 
+  async function prepare(req) {
+    const { agent, sid, text, id } = req
     let res
     try {
-      res = await worker.call(
-        'prepare_context',
-        {
-          user_text: text,
-          session_scope: cfg.sessionScope,
-          session_id: sid,
-          recall_budget: cfg.recallBudget,
-          attention_budget: cfg.attentionBudget,
-          max_chars: cfg.maxChars,
-          include_emotion: cfg.includeEmotion,
-        },
-        cfg.recallTimeoutMs,
-      )
+      res = await worker.call('prepare_context', contextParams(text, sid), cfg.recallTimeoutMs)
+      if (res?.ok === false || typeof res?.context_text !== 'string') throw new Error('invalid_result')
     } catch (err) {
-      log('warn', `prepare_context fail-open: ${err?.message || err}`)
-      clearAgentContext(agent)
+      if (!isCurrent(req)) return
+      req.finishedAt = Date.now()
+      // 超时请求可能仍在执行，不能重跑并再次阻塞首块。
+      req.canFallback = !/^worker_(?:startup_)?timeout/.test(err?.message || '')
+      log('warn', `prepare_context failed rid=${id} chars=${text.length} ms=${req.finishedAt - req.startedAt}`)
       return
     }
 
-    const ctxText = String(res?.context_text || '').trim()
-    buf.lastContextText = ctxText
-    setPreparedCache(text, ctxText, sid)
-    log('info', `prepare_context ok sid=${sid} len=${ctxText.length} q=${text.slice(0, 24)}`)
+    if (!isCurrent(req)) return
+    req.finishedAt = Date.now()
+    if (res.session_handoff && preparedSessions.has(sid)) return
+    req.result = res
+    const ctxText = res.context_text.trim()
+    log('info', `prepare_context ok rid=${id} chars=${text.length} len=${ctxText.length} ms=${req.finishedAt - req.startedAt}`)
+  }
 
-    const agentCtx = agent?.ctx
-    if (!agentCtx?.systemPrompt || typeof agentCtx.systemPrompt.context !== 'function') return
-
-    clearAgentContext(agent)
-    if (!ctxText) return
-
-    try {
-      const off = agentCtx.systemPrompt.context({
-        name: 'qingyi-mind',
-        order: cfg.order,
-        interpolate: false,
-        required: true,
-        text: ctxText,
-      })
-      const entry = mountedAgents.get(agent)
-      if (entry) entry.offContext = off
-      else mountedAgents.set(agent, { offContext: off, offs: [] })
-    } catch (err) {
-      log('warn', `systemPrompt.context mount failed: ${err?.message || err}`)
-    }
+  function refreshContextFor(agent, userText) {
+    if (!inScope(agent?.session, cfg.scopeCwd, agent)) return
+    const text = stripInjectedTags(userText)
+    if (!text) return
+    const buf = bufOf(sessionIdOf(agent.session))
+    if (sameRequest(buf.request, buf, text)) return buf.request.promise
+    const req = createRequest(agent, text, buf)
+    req.promise = prepare(req)
+    return req.promise
   }
 
   // 带外写队列：绝不阻塞 agent/turn-stopping
   const writeQueue = []
-  let draining = false
-  async function drainWrites() {
-    if (draining) return
-    draining = true
-    try {
+  let drainPromise = null
+  let disposing = false
+  function drainWrites() {
+    if (drainPromise) return drainPromise
+    drainPromise = Promise.resolve().then(async () => {
       while (writeQueue.length > 0) {
         const job = writeQueue.shift()
         try {
           const r = await worker.call('record_turn', job, cfg.writeTimeoutMs)
-          log('info', `record_turn ok turn=${job.turn_id} emotion=${r?.emotion?.rule || 'none'}`)
+          if (!r?.ok) {
+            log('warn', 'record_turn failed')
+            continue
+          }
+          log('info', `record_turn ok rid=${job.turn_id.split(':').at(-1)} emotion=${r?.emotion?.rule || 'none'}`)
         } catch (err) {
-          log('warn', `record_turn fail-open: ${err?.message || err}`)
+          log('warn', 'record_turn failed')
         }
       }
-    } finally {
-      draining = false
-    }
+    }).finally(() => { drainPromise = null })
+    return drainPromise
   }
 
   function enqueueTurnRecord(job) {
+    if (disposing) return
     writeQueue.push(job)
     setImmediate(() => void drainWrites())
   }
 
+  function skipTurn(buf) {
+    buf.postTool = postToolState()
+    buf.turnId = undefined
+    buf.request = null
+    buf.skipRecordTurn = true
+    buf.previous = undefined
+    buf.lastUserText = ''
+    buf.lastAssistantText = ''
+  }
+
+  // 本地与全局回调使用相同的来源检查，命中同一轮时共用预取。
+  function onInbox(agent, payload) {
+    try {
+      const msg = payload?.message ?? payload
+      if (!inScope(agent?.session, cfg.scopeCwd, agent) || hasChildContext(payload) || hasChildContext(msg)) return
+      if (payload?.agent && sessionIdOf(payload.agent.session) !== sessionIdOf(agent.session)) return
+      if (!mountedAgents.has(agent)) mountAgent(agent)
+      const src = String(msg?.source?.kind ?? '')
+      const sid = sessionIdOf(agent.session)
+      if (src === 'compact-checkpoint') return noteCompression(bufOf(sid))
+      if (SILENT_TURN_SOURCES.has(src)) return skipTurn(bufOf(sid))
+      if ((src && !['user', 'qq'].includes(src)) || CONTEXT_SOURCES.has(src) || (msg?.role && msg.role !== 'user')) return
+      const txt = extractText(msg)
+      const image = visionInput(msg, txt)
+      if ((!txt && !image) || isSyntheticHarnessText(cleanInput(txt))) return
+      beginUserTurn(sid, bufOf(sid), txt)
+      if (!image) void refreshContextFor(agent, txt)
+    } catch {}
+  }
+
   function mountAgent(agent) {
     if (!agent || mountedAgents.has(agent)) return
-    if (!inScope(agent.session, cfg.scopeCwd)) return
+    if (!inScope(agent.session, cfg.scopeCwd, agent)) return
     const offs = []
-    mountedAgents.set(agent, { offContext: null, offs })
+    mountedAgents.set(agent, { offs })
 
-    const sid = sessionIdOf(agent.session) || String(agent.id || 'default')
+    const sid = sessionIdOf(agent.session)
     const agentCtx = agent.ctx
+    if (ctx[CORDIS_CONTEXT] && agentCtx?.[CORDIS_CONTEXT]) {
+      try { offs.push(registerTools(agentCtx, agent)) }
+      catch { log('warn', 'agent tools unavailable') }
+    }
 
     if (agentCtx && typeof agentCtx.on === 'function') {
       try {
-        offs.push(
-          agentCtx.on('agent/inbox/inserted', (payload) => {
-            try {
-              const msg = payload?.message ?? payload
-              const src = String(msg?.source?.kind ?? '')
-              if (src && SILENT_TURN_SOURCES.has(src)) {
-                const buf = bufOf(sid)
-                buf.skipRecordTurn = true
-                buf.lastUserText = ''
-                buf.lastAssistantText = ''
-                return
-              }
-              if (src && CONTEXT_SOURCES.has(src)) return
-              const txt = extractText(msg)
-              if (!txt) return
-              const buf = bufOf(sid)
-              buf.skipRecordTurn = false
-              buf.turnSeq += 1
-              buf.lastUserText = txt
-              buf.lastAssistantText = ''
-              void refreshContextFor(agent, txt)
-            } catch {}
-          }),
-        )
+        offs.push(agentCtx.on('agent/inbox/inserted', payload => onInbox(agent, payload)))
       } catch {}
 
       try {
         offs.push(
-          agentCtx.on('agent/turn-stopping', () => {
+          agentCtx.on('agent/turn-stopping', (payload) => {
             try {
+              if (!inScope(agent.session, cfg.scopeCwd, agent) || hasChildContext(payload) ||
+                  (payload?.agent && payload.agent !== agent)) return
               const buf = bufOf(sid)
+              buf.request = null
+              buf.postTool = postToolState()
+              buf.compressed = false
               if (buf.skipRecordTurn) {
                 buf.skipRecordTurn = false
                 buf.lastUserText = ''
@@ -475,8 +413,19 @@ export function apply(ctx, config) {
               }
               const u = buf.lastUserText
               const a = buf.lastAssistantText
+              const turnId = buf.turnId || randomUUID()
+              buf.turnId = undefined
+              if ((u || a) && sessionIdOf(agent.session)) markPrepared(sid)
               if (!u && !a) return
-              const turnId = `${sid}:${buf.turnSeq}:${Date.now()}`
+              const receivedAt = buf.receivedAt
+              if (u) {
+                const q = cleanInput(u)
+                const anchors = anchorsOf(q)
+                // 仅明确提及才更新时间和轮次，补全出的主语不滚动续期。
+                if (anchors.length) buf.previous = { at: receivedAt, turnId, seq: buf.turnSeq, anchors }
+                else if (TOPIC_CHANGE.test(q)) buf.previous = undefined
+              }
+              buf.receivedAt = undefined
               buf.lastUserText = ''
               buf.lastAssistantText = ''
               enqueueTurnRecord({
@@ -485,6 +434,7 @@ export function apply(ctx, config) {
                 session_scope: cfg.sessionScope,
                 session_id: sid,
                 turn_id: turnId,
+                user_received_at: receivedAt,
                 source: 'dsh_chat',
               })
             } catch {}
@@ -492,15 +442,19 @@ export function apply(ctx, config) {
         )
       } catch {}
     }
+
+    // 主窗口挂载并通过 scopeCwd / 非子代理隔离校验后，静默预热常驻 Python worker，
+    // 消除重启后第一句 2.5s 冷启动超时（未匹配工作区或子代理绝不触达此处）。
+    void worker.ensureStarted().catch(() => {})
   }
 
   function unmountAgent(agent) {
     const entry = mountedAgents.get(agent)
     if (!entry) return
-    clearAgentContext(agent)
     for (const off of entry.offs) {
       try {
         if (typeof off === 'function') off()
+        else if (typeof off?.dispose === 'function') off.dispose()
       } catch {}
     }
     mountedAgents.delete(agent)
@@ -514,7 +468,12 @@ export function apply(ctx, config) {
           break
         }
       }
-      if (!stillUsed) turnBuffers.delete(sid)
+      if (!stillUsed) {
+        const buf = turnBuffers.get(sid)
+        if (buf) buf.request = null
+        changedDirs.delete(sid)
+        turnBuffers.delete(sid)
+      }
     }
   }
 
@@ -528,8 +487,12 @@ export function apply(ctx, config) {
 
   try {
     ctx.on('agent/created', (payload) => {
-      const agent = payload?.agent ?? payload
-      mountAgent(agent)
+      try {
+        if (!hasChildContext(payload)) mountAgent(payload?.agent ?? payload)
+      } catch {
+        // 这是串行创建钩子，异常会让 DSH 回滚整个会话。
+        log('warn', 'agent/created mount skipped')
+      }
     })
   } catch {}
 
@@ -542,59 +505,34 @@ export function apply(ctx, config) {
 
   // 2) 全局 inbox 兜底 + session/event 捕获助手回复原文
   try {
-    ctx.on('agent/inbox/inserted', (payload) => {
-      try {
-        const agent = payload?.agent
-        if (!agent) return
-        if (!mountedAgents.has(agent)) mountAgent(agent)
-        const msg = payload?.message ?? payload
-        const src = String(msg?.source?.kind ?? '')
-        const sid = sessionIdOf(agent.session) || String(agent.id || 'default')
-        if (src && SILENT_TURN_SOURCES.has(src)) {
-          const buf = bufOf(sid)
-          buf.skipRecordTurn = true
-          buf.lastUserText = ''
-          buf.lastAssistantText = ''
-          return
-        }
-        if (src && CONTEXT_SOURCES.has(src)) return
-        const txt = extractText(msg)
-        if (!txt) return
-        const buf = bufOf(sid)
-        buf.skipRecordTurn = false
-        if (buf.lastUserText !== txt) {
-          buf.turnSeq += 1
-          buf.lastUserText = txt
-          buf.lastAssistantText = ''
-        }
-        void refreshContextFor(agent, txt)
-      } catch {}
-    })
+    ctx.on('agent/inbox/inserted', payload => onInbox(payload?.agent, payload))
   } catch {}
 
   try {
     ctx.on('session/event', (session, event) => {
       try {
-        if (!inScope(session, cfg.scopeCwd)) return
+        const id = sessionIdOf(session)
+        if (event?.type === 'working-directory/change' && id && matchesWorkspace(session, cfg.scopeCwd)) {
+          changedDirs.set(id, event.data?.cwd || '')
+          if (!inScope(session, cfg.scopeCwd)) turnBuffers.delete(id)
+          return
+        }
+        if (event?.type === 'compaction/end' && !event.data?.error && scopedAgent(id, { session })) {
+          noteCompression(bufOf(id))
+          return
+        }
+        if (event?.type !== 'user/message' && event?.type !== 'assistant/message') return
+        if (hasChildContext(event) || hasChildContext(event.data) || hasChildContext(event.data?.message)) return
         const sid = sessionIdOf(session)
-        if (!sid) return
+        if (!session || !scopedAgent(sid, { session })) return
         const buf = bufOf(sid)
         if (event?.type === 'user/message') {
           const srcKind = String(event.data?.source?.kind ?? '')
-          if (srcKind && SILENT_TURN_SOURCES.has(srcKind)) {
-            buf.skipRecordTurn = true
-            buf.lastUserText = ''
-            buf.lastAssistantText = ''
-            return
-          }
+          if (SILENT_TURN_SOURCES.has(srcKind)) return skipTurn(buf)
           if (srcKind && srcKind !== 'user' && srcKind !== 'qq') return
           const txt = extractText(event.data)
-          if (txt) {
-            buf.skipRecordTurn = false
-            buf.turnSeq += 1
-            buf.lastUserText = txt
-            buf.lastAssistantText = ''
-          }
+          if ((!txt && !visionInput(event.data, txt)) || isSyntheticHarnessText(cleanInput(txt))) return
+          beginUserTurn(sid, buf, txt)
         } else if (event?.type === 'assistant/message') {
           if (buf.skipRecordTurn) return
           const txt = extractText(event.data?.message || event.data)
@@ -604,61 +542,149 @@ export function apply(ctx, config) {
     })
   } catch {}
 
-  // 2.5) llm/stream 副本尾注通道：穿透 dsh-agy-link (forwardSystemPrompt=false)，严格按 sessionId -> cwd 工作区隔离，绝不串到外区窗口，绝不落盘污染历史
+  // sessionId 必须能独立解析到目标窗口，不能借用其它已挂载的 agent。
+  function scopedAgent(sid, context) {
+    if (!sid || hasChildContext(context)) return null
+    if (context?.agent && sessionIdOf(context.agent.session) !== sid) return null
+    if (context?.agent && context?.session && context.agent.session !== context.session) return null
+    const explicit = context?.session ?? context?.agent?.session
+    if (explicit && (sessionIdOf(explicit) !== sid || !inScope(explicit, cfg.scopeCwd))) return null
+    for (const agent of mountedAgents.keys()) {
+      if (sessionIdOf(agent.session) !== sid) continue
+      if (context?.agent && context.agent !== agent) return null
+      return inScope(agent.session, cfg.scopeCwd, agent) ? agent : null
+    }
+    try {
+      const agents = typeof ctx.get === 'function' ? ctx.get('agents') : ctx.agents
+      for (const agent of agents?.list?.() || []) {
+        if (sessionIdOf(agent.session) !== sid) continue
+        if ((context?.agent && context.agent !== agent) || !inScope(agent.session, cfg.scopeCwd, agent)) return null
+        mountAgent(agent)
+        return agent
+      }
+    } catch {}
+    return null
+  }
+
+  // 两个入口在同一轮内共用查询占用、去重和预算。流入口直到首次迭代才占用。
+  const postToolEnabled = cfg.postToolRecall && cfg.postToolMaxPerTurn > 0 && cfg.recallBudget > 0
+  function prepareToolRecall(agent, sid, context, target, id) {
+    if (target.isError || target.error || target.status === 'error' || hasChildContext(target) ||
+        !(typeof target.content === 'string' || Array.isArray(target.content))) return
+    const buf = bufOf(sid)
+    const state = buf.postTool
+    const generation = beliefGeneration
+    const valid = () => turnBuffers.get(sid) === buf && buf.postTool === state &&
+      generation === beliefGeneration && !buf.skipRecordTurn && !context.signal?.aborted &&
+      scopedAgent(sid, context) === agent && state.count < cfg.postToolMaxPerTurn
+    if (!valid() || state.busy) return
+    const text = extractText(target)
+    if (!text || text.includes('<心智联想>')) return
+    const body = toolRecallBody(text)
+    if (!body) return
+    const hash = createHash('sha256').update(text).digest('hex')
+    const duplicate = () => (id && state.calls.has(id)) || state.hashes.has(hash)
+    if (duplicate()) return
+
+    return async function recall(append) {
+      if (!valid() || state.busy || duplicate()) return
+      state.busy = true
+      if (id) state.calls.add(id)
+      state.hashes.add(hash)
+      let timer, cancel
+      try {
+        // 客户端内部超时从启动后才开始计时，这里同时限制冷启动和无响应的 worker。
+        const result = await Promise.race([
+          new Promise(resolve => {
+            cancel = () => resolve(null)
+            timer = setTimeout(cancel, 500)
+            context.signal?.addEventListener?.('abort', cancel, { once: true })
+          }),
+          worker.call('recall_for_tool', {
+            body, session_id: sid, exclude_ids: [...state.ids],
+          }, 500),
+        ])
+        const ids = result?.recall_ids
+        const block = result?.context_text
+        if (!valid() || result?.ok === false || !Array.isArray(ids) || !ids.length || ids.length > 2 ||
+            new Set(ids).size !== ids.length ||
+            ids.some(id => typeof id !== 'string' || !id.trim() || state.ids.has(id)) ||
+            typeof block !== 'string' || Buffer.byteLength(block, 'utf8') > 700 || [...block].length > 350 ||
+            !/^<心智联想>\r?\n?[^<>\r\n]+(?:\r?\n[^<>\r\n]+)?\r?\n?<\/心智联想>$/.test(block)) return
+        const output = append(block, ids)
+        if (!output) return
+        state.count++
+        for (const id of ids) state.ids.add(id)
+        return output
+      } catch {
+        // 工具结果永不走同步兜底，也不记录原文或错误明细。
+      } finally {
+        state.busy = false
+        clearTimeout(timer)
+        context.signal?.removeEventListener?.('abort', cancel)
+      }
+    }
+  }
+
+  try {
+    ctx.on('tools/post-execute', async function (exec, result, next) {
+      const decision = await next()
+      try {
+        const toolName = exec?.name
+        if (!postToolEnabled || decision?.kind === 'block' || decision?.value !== undefined ||
+            !isReadTool(toolName) || result?.isError || exec.signal?.aborted ||
+            !exec.agent || hasChildContext(exec) || hasChildContext(result)) return decision
+        const content = decision?.content ?? result?.content
+        if (!Array.isArray(content)) return decision
+
+        // 桥接调用可能只携带 agent.id，只允许解析到已挂载的主会话。
+        let agent = exec.agent
+        if (!agent.session && typeof agent.id === 'string' && agent.id) {
+          agent = [...mountedAgents.keys()].find(a => (a.id ?? sessionIdOf(a.session)) === exec.agent.id)
+        }
+        const sid = sessionIdOf(agent?.session)
+        const context = agent === exec.agent ? exec : { agent, session: exec.session, signal: exec.signal }
+        if (!agent || scopedAgent(sid, context) !== agent) return decision
+        const start = Date.now()
+        const recall = prepareToolRecall(agent, sid, context, { content }, exec.callId ?? exec.id)
+        if (!recall) return decision
+        const accepted = await recall((block, ids) => {
+          const nextContent = [...content, { type: 'text', text: block }]
+          const output = { ...(decision || {}), kind: 'accept', content: nextContent }
+          delete output.value
+          log('info', `tools/post-execute recalled tool=${toolName} ids=${ids.length} ms=${Date.now() - start}`)
+          return output
+        })
+        return accepted ?? decision
+      } catch {
+        return decision
+      }
+    })
+  } catch {
+    log('warn', 'tools/post-execute hook skipped')
+  }
+
+  // 2.5) 只改请求副本。监听器同步返回 AsyncIterable，未命中时在首次迭代等待。
   if (cfg.injectIntoUserTail) {
     const clonedOptions = new WeakSet()
 
-    const isRequestInScope = (options) => {
-      if (!cfg.scopeCwd) return true
-      const reqSid = typeof options?.sessionId === 'string' ? options.sessionId.trim() : ''
-
-      // 1) 优先按 options.sessionId 精确核对该会话自己的 cwd，绝不因为后台挂着本区窗口就误伤外区会话
-      if (reqSid) {
-        // 先查已挂载的本区 agent
-        for (const a of mountedAgents.keys()) {
-          if (sessionIdOf(a?.session) === reqSid) return true
-        }
-        // 再查 agents 服务里的全部会话（可明确识别外区会话并拒绝）
-        try {
-          const agentsSvc = typeof ctx?.get === 'function' ? ctx.get('agents') : ctx?.agents
-          if (agentsSvc && typeof agentsSvc.list === 'function') {
-            for (const a of agentsSvc.list() || []) {
-              if (sessionIdOf(a?.session) === reqSid) {
-                if (inScope(a?.session, cfg.scopeCwd)) {
-                  mountAgent(a)
-                  return true
-                }
-                return false
-              }
-            }
-          }
-        } catch {}
-        // 再查 sessions 服务
-        try {
-          const sessionsSvc = typeof ctx?.get === 'function' ? ctx.get('sessions') : ctx?.sessions
-          const sess =
-            sessionsSvc && typeof sessionsSvc.get === 'function' ? sessionsSvc.get(reqSid) : null
-          if (sess) return inScope(sess, cfg.scopeCwd)
-        } catch {}
-        // 有 sessionId 却不在本区已知会话中时，保守放行不注入，绝不串台
-        return false
-      }
-
-      // 2) 极少数不带 sessionId 的调用：仅当存在本区 agent 且无外区混淆时兜底
-      if (mountedAgents.size > 0) return true
-      try {
-        const agentsSvc = typeof ctx?.get === 'function' ? ctx.get('agents') : ctx?.agents
-        if (agentsSvc && typeof agentsSvc.list === 'function') {
-          for (const a of agentsSvc.list() || []) {
-            if (inScope(a?.session, cfg.scopeCwd)) {
-              mountAgent(a)
-              return true
-            }
-          }
-          return false
-        }
-      } catch {}
-      return false
+    function afterTool(index, agent, sid, runtime, options, next) {
+      const target = options.messages[index]
+      const recall = prepareToolRecall(agent, sid, options, target, target.tool_call_id || target.toolCallId)
+      if (!recall) return next()
+      return (async function* () {
+        const stream = await recall(block => {
+          const content = Array.isArray(target.content)
+            ? [...target.content, { type: 'text', text: block }]
+            : `${target.content}\n\n${block}`
+          const copy = { ...options, messages: options.messages.slice() }
+          copy.messages[index] = { ...target, content }
+          clonedOptions.add(copy)
+          try { return runtime.stream(copy) }
+          catch { clonedOptions.delete(copy) }
+        })
+        if (!options.signal?.aborted) yield* (stream ?? next())
+      })()
     }
 
     try {
@@ -669,287 +695,195 @@ export function apply(ctx, config) {
 
         const runtime = this && typeof this.stream === 'function' ? this : null
         if (!runtime) return next()
-        if (!isRequestInScope(options)) return next()
+        const sid = typeof options.sessionId === 'string' ? options.sessionId.trim() : ''
+        const agent = scopedAgent(sid, options)
+        if (!agent || hasChildContext(runtime) || options.signal?.aborted) return next()
 
         const messages = options.messages
         if (!Array.isArray(messages) || messages.length === 0) return next()
 
-        // 精准定位最后一条 assistant 之后的最新一条真人 user 消息（跳过 Time sampled... 等系统壳），工具中间步不重复塞
-        const targetIdx = findRealTrailingUserIndex(messages)
+        if (postToolEnabled) {
+          const index = readToolIndex(messages)
+          if (index >= 0) return afterTool(index, agent, sid, runtime, options, next)
+        }
+        const textIdx = findRealTrailingUserIndex(messages)
+        const targetIdx = cfg.visionRecallEnabled ? trailingImageIndex(messages, textIdx) : textIdx
         if (targetIdx < 0) return next()
         const targetMsg = messages[targetIdx]
 
         const rawUserText = extractText(targetMsg)
-        if (!rawUserText || rawUserText.includes('<心智>')) return next()
+        if (isSyntheticHarnessText(cleanInput(rawUserText))) return next()
 
+        const image = visionInput(targetMsg, rawUserText)
         const cleanText = stripInjectedTags(rawUserText)
+        if (!cleanText && !image) return next()
+
+        if (hasChildContext(targetMsg)) return next()
+        const buf = bufOf(sid)
+        const header = messages.findLast((m, i) => i < targetIdx && (
+          m?.source?.kind === 'compact-checkpoint' ||
+          (['user','system','developer'].includes(m?.role) && SUMMARY.test(extractText(m)))))
+        const marker = header && (header.source?.compactionId || extractText(header).slice(0, 160))
+        if ((buf.historyCount >= 6 && messages.length * 2 <= buf.historyCount) ||
+            (buf.historyCount !== undefined && marker && marker !== buf.summaryMarker)) noteCompression(buf)
+        buf.historyCount = messages.length
+        buf.summaryMarker = marker
+        const { turnId } = buf
+        const generation = beliefGeneration
+        const start = Date.now()
+        const valid = () => turnBuffers.get(sid) === buf && buf.turnId === turnId &&
+          !buf.skipRecordTurn && generation === beliefGeneration && chinaDay(start) === chinaDay(Date.now()) &&
+          !options.signal?.aborted && inScope(agent.session, cfg.scopeCwd, agent) && !hasChildContext(options)
+
+        function forward(req, cache) {
+          if (!valid() || !isCurrent(req)) return next()
+          if (req.canFallback && cfg.allowSyncFallback) {
+            req.canFallback = false
+            req.result = prepareSyncFallback(req)
+            if (!valid()) return next()
+          }
+          const res = req.result
+          const ctxText = res?.context_text?.trim()
+          log('info', `llm/stream rid=${req.id} chars=${cleanText.length} cache=${cache} ms=${Date.now() - start}`)
+          if (!ctxText || (res.session_handoff && preparedSessions.has(sid))) return next()
+
+          const stripOld = text => text.replace(/<心智>[\s\S]*?<\/心智>/g, '').trimEnd()
+          let content
+          if (Array.isArray(targetMsg.content)) {
+            const blocks = targetMsg.content.map(b => {
+              if (typeof b === 'string') return b.includes('<心智>') ? stripOld(b) : b
+              return b?.type === 'text' && b.text?.includes('<心智>') ? {...b, text:stripOld(b.text)} : b
+            }).filter(b => b !== '' && !(b?.type === 'text' && !b.text))
+            content = [...blocks, { type: 'text', text: ctxText }]
+          } else if (typeof targetMsg.content === 'string') {
+            content = `${rawUserText.includes('<心智>') ? stripOld(targetMsg.content) : targetMsg.content}\n\n${ctxText}`
+          } else return next()
+
+          const copy = { ...options, messages: messages.slice() }
+          copy.messages[targetIdx] = { ...targetMsg, content }
+          clonedOptions.add(copy)
+          try {
+            const stream = runtime.stream(copy)
+            markPrepared(sid)
+            req.injected = true
+            if (Array.isArray(res.recall_ids)) {
+              for (const id of res.recall_ids) buf.postTool.ids.add(id)
+            }
+            log('info', `llm/stream tail-injected rid=${req.id} len=${ctxText.length}`)
+            return stream
+          } catch {
+            clonedOptions.delete(copy)
+            log('warn', `llm/stream re-enter failed rid=${req.id}`)
+            return next()
+          }
+        }
+
+        const original = buf.request
+        if (image) {
+          return (async function* () {
+            if (!valid()) return yield* next()
+            const summary = await describeImage(image, options.signal)
+            if (options.signal?.aborted) return
+            if (!summary || !valid() || (buf.request !== original && !sameRequest(buf.request, buf, summary))) {
+              return yield* next()
+            }
+            // 摘要仅作为检索词。buf.lastUserText 和图片块保持原样。
+            const promise = refreshContextFor(agent, summary)
+            const req = buf.request
+            await promise
+            if (options.signal?.aborted) return
+            if (!req?.result) return yield* next()
+            yield* forward(req, 'vision')
+          })()
+        }
         if (!cleanText) return next()
-
-        const reqSid = typeof options?.sessionId === 'string' ? options.sessionId.trim() : ''
-        let ctxText = getPreparedCache(cleanText, reqSid)
-        if (ctxText === null) {
-          ctxText = prepareSyncFallback(cleanText, reqSid)
-        }
-        if (!ctxText) return next()
-
-        let nextTarget
-        if (Array.isArray(targetMsg.content)) {
-          nextTarget = { ...targetMsg, content: [...targetMsg.content, { type: 'text', text: ctxText }] }
-        } else if (typeof targetMsg.content === 'string') {
-          nextTarget = { ...targetMsg, content: `${targetMsg.content}\n\n${ctxText}` }
-        } else {
-          return next()
+        const cached = sameRequest(original, buf, cleanText) ? original : null
+        if (cached?.result) return forward(cached, 'hit')
+        if (!cfg.reuseAsyncContext) {
+          if (!cfg.allowSyncFallback || !valid()) return next()
+          const req = createRequest(agent, cleanText, buf)
+          req.canFallback = true
+          req.finishedAt = Date.now()
+          return forward(req, 'miss:rollback')
         }
 
-        const nextMessages = messages.slice()
-        nextMessages[targetIdx] = nextTarget
-        const copy = { ...options, messages: nextMessages }
-        clonedOptions.add(copy)
-
-        try {
-          const stream = runtime.stream(copy)
-          log('info', `llm/stream tail-injected idx=${targetIdx}/${messages.length - 1} len=${ctxText.length} q=${cleanText.slice(0, 24)}`)
-          return stream
-        } catch (err) {
-          clonedOptions.delete(copy)
-          log('warn', `llm/stream re-enter failed (fail-open): ${err?.message || err}`)
-          return next()
-        }
+        return (async function* () {
+          const { signal } = options
+          if (signal?.aborted) return
+          const pending = sameRequest(buf.request, buf, cleanText)
+          if (!valid() || (buf.request !== original && !pending)) return yield* next()
+          const cache = !pending ? 'miss:no-prefetch' : buf.request.finishedAt ? 'miss:unavailable' : 'miss:inflight'
+          const promise = pending ? buf.request.promise : refreshContextFor(agent, cleanText)
+          const req = buf.request
+          if (signal?.addEventListener) {
+            let cancel
+            const aborted = new Promise(resolve => { cancel = resolve })
+            signal.addEventListener('abort', cancel, { once: true })
+            try { await Promise.race([promise, aborted]) }
+            finally { signal.removeEventListener('abort', cancel) }
+            if (signal.aborted) return
+          } else await promise
+          // 仅转发一次。流开始后的错误、return() 与取消均交给底层迭代器。
+          yield* forward(req, cache)
+        })()
       })
     } catch (err) {
-      log('warn', `llm/stream hook skipped: ${err?.message || err}`)
+      log('warn', 'llm/stream hook skipped')
     }
   }
 
-  // 3) 注册 4 个干净工具给 Agent 主动调用
-  try {
-    ctx.inject(['tools'], (scope) => {
-      if (!scope?.tools || typeof scope.tools.register !== 'function') return
-
-      const reg = (def) => {
-        if (typeof scope.effect === 'function') {
-          scope.effect(() => scope.tools.register(def))
-        } else {
-          scope.tools.register(def)
-        }
-      }
-
-      reg({
-        name: 'mind_remember',
-        description:
-          '往心智账本里记一条有依据的承诺（commitment）、目标（goal）或信念（belief）。走单一写入者校验，不凭空编造。',
-        parameters: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {
-            kind: {
-              type: 'string',
-              enum: ['commitment', 'goal', 'belief'],
-              description: '要记的类型：commitment（答应他的事/约定）、goal（自己想做的事）、belief（确认过的事实或规矩）。',
-            },
-            text: { type: 'string', description: '具体内容。' },
-            quote: { type: 'string', description: '来源原句片段（记 belief 时可选，默认取 source_text）。' },
-            source_text: { type: 'string', description: '原话或背景出处。' },
-            due_hours: { type: 'number', description: '仅 commitment 可选：多少小时后到期。' },
-          },
-          required: ['kind', 'text'],
-        },
-        output: {
-          schema: {
-            type: 'object',
-            properties: { ok: { type: 'boolean' }, text: { type: 'string' } },
-          },
-          render: (_args, value) => [{ type: 'text', text: value?.text ?? '记录失败。' }],
-        },
-        async execute(args) {
-          const kind = String(args?.kind || '').trim()
-          const text = String(args?.text || '').trim()
-          if (!text) return { ok: false, text: '内容不能为空。' }
-          try {
-            if (kind === 'commitment') {
-              const dueTs = Number.isFinite(Number(args?.due_hours)) && Number(args.due_hours) > 0
-                ? Date.now() / 1000 + Number(args.due_hours) * 3600
-                : null
-              const res = await worker.call(
-                'add_commitment',
-                { text, due_ts: dueTs, source_text: args?.source_text || text, session_scope: cfg.sessionScope },
-                cfg.writeTimeoutMs,
-              )
-              const cid = res?.projection?.object_ids?.commitment || ''
-              return { ok: Boolean(res?.ok), text: res?.ok ? `已记下承诺 [${cid}]：${text}` : `未写入：${JSON.stringify(res?.projection?.reasons || [])}` }
-            }
-            if (kind === 'goal') {
-              const res = await worker.call(
-                'add_goal',
-                { text, source_text: args?.source_text || text, session_scope: cfg.sessionScope },
-                cfg.writeTimeoutMs,
-              )
-              return { ok: Boolean(res?.ok), text: res?.ok ? `已记下目标 [${res.goal_id}]：${text}` : '写入目标失败。' }
-            }
-            const res = await worker.call(
-              'commit_belief',
-              {
-                proposition: text,
-                quote: args?.quote || '',
-                source_text: args?.source_text || text,
-                session_scope: cfg.sessionScope,
-              },
-              cfg.writeTimeoutMs,
-            )
-            const bid = res?.projection?.object_ids?.belief || ''
-            return {
-              ok: Boolean(res?.ok),
-              text: res?.ok
-                ? `已落账信念 [${bid}]（来源事件 ${res.event_id}）：${text}`
-                : `准入/来源门未通过（${res?.projection?.decision}）：${(res?.projection?.reasons || []).join(', ')}`,
-            }
-          } catch (err) {
-            return { ok: false, text: `心智引擎暂不可用（不影响聊天）：${err?.message || err}` }
-          }
-        },
-      })
-
-      reg({
-        name: 'mind_complete',
-        description: '把一条已记下的承诺（cmt_...）或目标（gol_.../g_...）标记为已完成（kept）或取消（cancelled），之后不再主动提醒。',
-        parameters: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {
-            id: { type: 'string', description: '承诺或目标 ID（例如 cmt_xxx 或 gol_xxx）。' },
-            status: { type: 'string', enum: ['kept', 'cancelled', 'broken'], description: '默认 kept。' },
-            note: { type: 'string', description: '简短完成说明（可选）。' },
-          },
-          required: ['id'],
-        },
-        output: {
-          schema: {
-            type: 'object',
-            properties: { ok: { type: 'boolean' }, text: { type: 'string' } },
-          },
-          render: (_args, value) => [{ type: 'text', text: value?.text ?? '操作失败。' }],
-        },
-        async execute(args) {
-          try {
-            const res = await worker.call(
-              'complete_commitment',
-              {
-                id: String(args?.id || '').trim(),
-                status: String(args?.status || 'kept'),
-                note: String(args?.note || ''),
-                session_scope: cfg.sessionScope,
-              },
-              cfg.writeTimeoutMs,
-            )
-            return {
-              ok: Boolean(res?.ok),
-              text: res?.ok
-                ? `已更新 [${res.id}] 为 ${res.status}：${res.text}`
-                : res?.error && res.error !== 'not_found'
-                  ? `更新失败 [${args?.id}]：${res.error}`
-                  : `未找到对象：${args?.id}`,
-            }
-          } catch (err) {
-            return { ok: false, text: `心智引擎暂不可用：${err?.message || err}` }
-          }
-        },
-      })
-
-      reg({
-        name: 'mind_explain',
-        description: '查询某条信念或关键词的因果证据链（当前结论、历史修订原因、逐字原句出处与原始事件时间）。',
-        parameters: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {
-            query: { type: 'string', description: '信念 ID（bel_...）或关键词。' },
-            limit: { type: 'integer', description: '最多返回几条链，默认 3。' },
-          },
-          required: ['query'],
-        },
-        output: {
-          schema: {
-            type: 'object',
-            properties: { ok: { type: 'boolean' }, text: { type: 'string' } },
-          },
-          render: (_args, value) => [{ type: 'text', text: value?.text ?? '查不到。' }],
-        },
-        async execute(args) {
-          try {
-            const res = await worker.call(
-              'explain_belief',
-              { query: String(args?.query || '').trim(), limit: num(args?.limit, 3, 1, 8) },
-              cfg.writeTimeoutMs,
-            )
-            const chains = res?.chains || []
-            if (!chains.length) return { ok: true, text: `没查到与「${args?.query}」相关的信念证据链。` }
-            const lines = chains.map((c) => {
-              const spanStr = (c.spans || []).map((s) => `原句[${s.event_id}]:「${s.quote.slice(0, 80)}」`).join('；')
-              const revStr = (c.revisions || []).length
-                ? `修订 ${c.revisions.length} 次（最近理由：${c.revisions[0].reason || '无'}）`
-                : '未修订'
-              return `- [${c.belief_id}] (${c.status}, ${c.source}, ${c.last_ts}) ${c.proposition}\n  证据: ${spanStr || '无逐字 span'} | ${revStr}`
-            })
-            return { ok: true, text: lines.join('\n') }
-          } catch (err) {
-            return { ok: false, text: `查询失败：${err?.message || err}` }
-          }
-        },
-      })
-
-      reg({
-        name: 'mind_recall',
-        description: '主动用 Ripple 涟漪检索翻记忆，同时列出当前未完成的承诺与目标。',
-        parameters: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {
-            query: { type: 'string', description: '要找的关键词或问题。' },
-            budget: { type: 'integer', description: '最多返回几条记忆线索，默认 5。' },
-          },
-          required: ['query'],
-        },
-        output: {
-          schema: {
-            type: 'object',
-            properties: { ok: { type: 'boolean' }, text: { type: 'string' } },
-          },
-          render: (_args, value) => [{ type: 'text', text: value?.text ?? '查不到。' }],
-        },
-        async execute(args) {
-          try {
-            const res = await worker.call(
-              'prepare_context',
-              {
-                user_text: String(args?.query || '').trim(),
-                session_scope: cfg.sessionScope,
-                recall_budget: num(args?.budget, 5, 1, 10),
-                attention_budget: 6,
-                max_chars: 2400,
-                include_emotion: cfg.includeEmotion,
-                apply_session_cooldown: false,
-              },
-              cfg.writeTimeoutMs,
-            )
-            return { ok: true, text: res?.context_text || '当前没有命中的记忆线索或未完成承诺。' }
-          } catch (err) {
-            return { ok: false, text: `检索暂不可用：${err?.message || err}` }
-          }
-        },
-      })
+  // 3) 注册心智工具给助手主动调用
+  function registerTools(owner, boundAgent) {
+    return registerMindTools(owner, boundAgent, {
+      cfg,
+      worker,
+      scopedAgent,
+      ensureUserEvent,
+      invalidateBeliefContext,
+      turnBuffers,
+      isCurrent,
     })
-  } catch (err) {
-    log('warn', `tools.register skipped: ${err?.message || err}`)
   }
+  // 非 Cordis 适配器仍需执行相同的步骤准入与调用校验。
+  if (!ctx[CORDIS_CONTEXT] && typeof ctx.inject === 'function') registerTools(ctx)
 
-  // 4) 卸载清理
+  // 4) 可选只读可视化面板（v4 Bento 前端）
+  const viewerLauncher = cfg.viewerEnabled
+    ? createViewerLauncher({
+        pythonPath: cfg.pythonPath,
+        viewerPath: cfg.viewerPath,
+        dbPath: cfg.dbPath,
+        sessionScope: cfg.sessionScope,
+        port: cfg.viewerPort,
+        mode: cfg.viewerMode,
+        onLog: log,
+      })
+    : null
+  if (viewerLauncher) viewerLauncher.start()
+
+  // 5) 卸载清理
   try {
-    ctx.on('dispose', () => {
+    ctx.on('dispose', async () => {
+      disposing = true
       for (const agent of [...mountedAgents.keys()]) unmountAgent(agent)
-      void worker.stop()
+      if (viewerLauncher) viewerLauncher.stop()
+      let timer
+      try {
+        await Promise.race([
+          drainWrites(),
+          new Promise(resolve => { timer = setTimeout(resolve, cfg.writeTimeoutMs) }),
+        ])
+      } finally {
+        clearTimeout(timer)
+        if (writeQueue.length) {
+          log('warn', `record_turn drain timed out, pending=${writeQueue.length}`)
+          writeQueue.length = 0
+        }
+        await worker.stop()
+      }
     })
   } catch {}
 
   // 返回测试句柄（不影响 Cordis，方便 E2E 脚本直接测内部 worker 与延迟）
-  return { worker, refreshContextFor, flushWrites: drainWrites }
+  return { worker, viewer: viewerLauncher, refreshContextFor, flushWrites: drainWrites }
 }

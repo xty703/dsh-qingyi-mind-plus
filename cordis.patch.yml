@@ -1,5 +1,4 @@
 # dsh-qingyi-mind bundle patch —— 把 Qingyi-Mind 心智插件挂进 DSH profile 配置树。
-# 请按需修改 scopeCwd 与 dbPath 后启用（也可参考 cordis.patch.yml.example）。
 - insert:
     - id: qingyi-mind
       name: 'dsh-qingyi-mind'
@@ -7,9 +6,17 @@
         enabled: true
         scopeCwd: ''
         sessionScope: 'private:default'
-        dbPath: './data/mind.sqlite'
+        dbPath: ''
         includeEmotion: true
         recallBudget: 4
         attentionBudget: 4
         maxChars: 1500
+        viewerEnabled: true
+        viewerPort: 8765
+        viewerMode: 'live'
+        # 可选：单发图片无配文时调用外部视觉模型生成摘要以触发记忆召回（不配密钥则自动跳过）
+        # visionBaseUrl: 'https://api.deepseek.com/chat/completions'
+        # visionModel: 'deepseek-flash'
+        # visionApiKey: ''   # 留空时默认读取环境变量 DEEPSEEK_API_KEY 或 ~/.dsh/.credentials.yaml
+        # visionTimeoutMs: 2500
         order: 902
